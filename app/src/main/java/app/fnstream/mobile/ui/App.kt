@@ -1730,11 +1730,13 @@ private fun DetailScreen(
                     }
                     d to err
                 }
-                val childrenDef = if (item.isDirectory) async {
+                val childrenDef: kotlinx.coroutines.Deferred<List<MediaItem>>? =
+                    if (item.isDirectory) async {
                     runCatching { api.children(session, item.guid) }
                         .getOrDefault(emptyList())
                 } else null
-                val seasonsDef = if (item.isTv || item.numberOfSeasons > 0) {
+                val seasonsDef: kotlinx.coroutines.Deferred<List<MediaItem>>? =
+                    if (item.isTv || item.numberOfSeasons > 0) {
                     async {
                         try {
                             api.seasons(session, item.guid)
