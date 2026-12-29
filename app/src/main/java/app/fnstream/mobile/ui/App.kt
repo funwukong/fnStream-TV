@@ -39,13 +39,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.Link
-import androidx.compose.material.icons.filled.LiveTv
-import androidx.compose.material.icons.filled.Movie
-import androidx.compose.material.icons.filled.Search
-import androidx.compose.material.icons.filled.Settings
-import androidx.compose.material.icons.filled.Star
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
@@ -868,7 +861,9 @@ private fun HomeScreen(
 
     LaunchedEffect(Unit) { load() }
 
-    PreloadPosters(continueItems)
+    PreloadPosters(continueItems) {
+        (recentState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1) + 1
+    }
     Column(Modifier.fillMaxSize().padding(horizontal = 32.dp, vertical = 12.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             // 左上 logo + 站名
@@ -929,33 +924,33 @@ private fun HomeScreen(
         ) {
             TvButton(
                 "点播",
-                icon = Icons.Filled.Movie, onClick = onVod, big = true,
+                icon = app.fnstream.mobile.R.drawable.ic_home_movie, onClick = onVod, big = true,
                 modifier = Modifier.weight(1f).height(92.dp),
                 focusRequester = vodFocus,
             )
             TvButton(
                 "直播",
-                icon = Icons.Filled.LiveTv, onClick = onLive, big = true,
+                icon = app.fnstream.mobile.R.drawable.ic_home_live_tv, onClick = onLive, big = true,
                 modifier = Modifier.weight(1f).height(92.dp),
             )
             TvButton(
                 "搜索",
-                icon = Icons.Filled.Search, onClick = onSearch, big = true,
+                icon = app.fnstream.mobile.R.drawable.ic_home_search, onClick = onSearch, big = true,
                 modifier = Modifier.weight(1f).height(92.dp),
             )
             TvButton(
                 "收藏",
-                icon = Icons.Filled.Star, onClick = onFavorites, big = true,
+                icon = app.fnstream.mobile.R.drawable.ic_home_star, onClick = onFavorites, big = true,
                 modifier = Modifier.weight(1f).height(92.dp),
             )
             TvButton(
                 "连接",
-                icon = Icons.Filled.Link, onClick = onConnect, big = true,
+                icon = app.fnstream.mobile.R.drawable.ic_home_link, onClick = onConnect, big = true,
                 modifier = Modifier.weight(1f).height(92.dp),
             )
             TvButton(
                 "设置",
-                icon = Icons.Filled.Settings, onClick = onSettings, big = true,
+                icon = app.fnstream.mobile.R.drawable.ic_home_settings, onClick = onSettings, big = true,
                 modifier = Modifier.weight(1f).height(92.dp),
             )
         }
@@ -1190,7 +1185,8 @@ private fun VodScreen(
                             val known = libraryItems.map { it.guid }.toSet()
                             libraryItems.addAll(list.filter { it.guid !in known })
                             libraryPage += 1; libraryTotal = total
-                            HomeCache.libraryItems = libraryItems.toList()
+                            HomeCache.libraryItems =
+                                libraryItems.take(600)
                             HomeCache.libraryTotal = total
                         }
                     } catch (e: ApiException) {
@@ -1201,7 +1197,9 @@ private fun VodScreen(
             }
     }
 
-    PreloadPosters(libraryItems)
+    PreloadPosters(libraryItems) {
+        (gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1) + 1
+    }
     Column(Modifier.fillMaxSize().padding(horizontal = 28.dp, vertical = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TvButton("返回", onClick = onBack)
@@ -1449,7 +1447,10 @@ private fun SearchScreen(
             runCatching { resultFocus.requestFocus() }
         }
     }
-    PreloadPosters(results.orEmpty())
+    val searchGridState = rememberLazyGridState()
+    PreloadPosters(results.orEmpty()) {
+        (searchGridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1) + 1
+    }
     Column(Modifier.fillMaxSize().padding(horizontal = 28.dp, vertical = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             TvButton("返回", onClick = onBack)
@@ -1528,6 +1529,7 @@ private fun SearchScreen(
             results!!.isEmpty() -> EmptyBox("没有搜到，换个关键词试试")
             else -> LazyVerticalGrid(
                 columns = GridCells.Adaptive(130.dp),
+                state = searchGridState,
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -1587,47 +1589,83 @@ private fun DetailScreen(
         loading = true
         error = ""
         try {
-            val d = api.detail(session, item.guid)
-            detail = d ?: item
-            // TMDB 补全详情简介/评分（成人跳过在 TmdbFill 内）
-            val cur = detail!!
-            if (cur.overview.isEmpty() || cur.score.isEmpty()) {
-                app.fnstream.mobile.core.TmdbFill.fill(cur)?.let { meta ->
-                    cast = meta.cast
-                    detail = cur.copy(
-                        overview = cur.overview.ifEmpty { meta.overview },
-                        score = cur.score.ifEmpty { meta.score },
-                    )
+            // 批次A第3项：detail/children/seasons 按条目已知形态并行拉取，
+            // detail 一返回就上屏放行预览与焦点；TMDB 补全后台回填不挡主链。
+            kotlinx.coroutines.coroutineScope {
+                val detailDef = async {
+                    var err: ApiException? = null
+                    val d = try {
+                        api.detail(session, item.guid)
+                    } catch (e: ApiException) {
+                        err = e
+                        null
+                    }
+                    d to err
                 }
-            }
-            favorite = (d ?: item).isFavorite
-            val effective = d ?: item
-            if (effective.isDirectory || item.isDirectory) {
-                children = api.children(session, item.guid)
-            }
-            if (effective.isTv || item.isTv || effective.numberOfSeasons > 0) {
-                seasons = try {
-                    api.seasons(session, item.guid)
-                } catch (_: ApiException) {
-                    emptyList()
+                val childrenDef = if (item.isDirectory) async {
+                    runCatching { api.children(session, item.guid) }
+                        .getOrDefault(emptyList())
+                } else null
+                val seasonsDef = if (item.isTv || item.numberOfSeasons > 0) {
+                    async {
+                        try {
+                            api.seasons(session, item.guid)
+                        } catch (_: ApiException) {
+                            emptyList()
+                        }
+                    }
+                } else null
+                val (d, detailError) = detailDef.await()
+                if (detailError != null) {
+                    // 线路文件夹详情可能不存在，回退到子项列表
+                    children = childrenDef?.await()
+                        ?: runCatching { api.children(session, item.guid) }
+                            .getOrDefault(emptyList())
+                    detail = item
+                    if (children.isEmpty()) error = detailError.userMessage()
+                    return@coroutineScope
                 }
+                detail = d ?: item
+                favorite = (d ?: item).isFavorite
+                val cur = detail!!
+                if (cur.overview.isEmpty() || cur.score.isEmpty()) {
+                    scope.launch {
+                        app.fnstream.mobile.core.TmdbFill.fill(cur)
+                            ?.let { meta ->
+                                cast = meta.cast
+                                if (detail?.guid == cur.guid) {
+                                    detail = cur.copy(
+                                        overview = cur.overview
+                                            .ifEmpty { meta.overview },
+                                        score = cur.score
+                                            .ifEmpty { meta.score },
+                                    )
+                                }
+                            }
+                    }
+                }
+                val effective = d ?: item
+                children = childrenDef?.await()
+                    ?: if (effective.isDirectory) {
+                        api.children(session, item.guid)
+                    } else emptyList()
+                seasons = seasonsDef?.await()
+                    ?: if (effective.isTv ||
+                        effective.numberOfSeasons > 0
+                    ) {
+                        try {
+                            api.seasons(session, item.guid)
+                        } catch (_: ApiException) {
+                            emptyList()
+                        }
+                    } else emptyList()
                 if (seasons.isNotEmpty()) {
                     selectedSeason = 0
                     loadEpisodes(seasons[0])
                 }
             }
-            if (children.isEmpty() && !effective.isDirectory && item.isDirectory) {
-                children = api.children(session, item.guid)
-            }
         } catch (e: ApiException) {
-            // 线路文件夹详情可能不存在，回退到子项列表
-            try {
-                children = api.children(session, item.guid)
-                detail = item
-                if (children.isEmpty()) error = e.userMessage()
-            } catch (_: ApiException) {
-                error = e.userMessage()
-            }
+            error = e.userMessage()
         } finally {
             loading = false
         }
@@ -1640,8 +1678,8 @@ private fun DetailScreen(
     val firstLineFocus = remember { FocusRequester() }
     var focusDone by remember { mutableStateOf(false) }
     var showOverview by remember { mutableStateOf(false) }
-    LaunchedEffect(loading, children.size, episodes.size) {
-        if (!loading && !focusDone) {
+    LaunchedEffect(detail, children.size, episodes.size) {
+        if (!focusDone && (detail != null || children.isNotEmpty())) {
             focusDone = true
             runCatching {
                 if (children.isEmpty() && shown.canPlay && !shown.isDirectory) {
@@ -1703,7 +1741,7 @@ private fun DetailScreen(
                     session = session,
                     api = api,
                     item = shown,
-                    canPreview = !loading && children.isEmpty() &&
+                    canPreview = children.isEmpty() &&
                         shown.canPlay && !shown.isDirectory,
                     onPlayFull = {
                         if (children.isEmpty() && shown.canPlay &&
@@ -2341,7 +2379,10 @@ private fun FavoritesScreen(
             runCatching { favPosterFocus.requestFocus() }
         }
     }
-    PreloadPosters((if (tab == 0) favorites else history).orEmpty())
+    val favGridState = rememberLazyGridState()
+    PreloadPosters((if (tab == 0) favorites else history).orEmpty()) {
+        (favGridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1) + 1
+    }
 
     /** 删除历史：先本地隐藏保底，再尝试同步服务端并回查验证。 */
     fun deleteHistoryItems(items: List<MediaItem>, label: String) {
@@ -2433,6 +2474,7 @@ private fun FavoritesScreen(
             )
             else -> LazyVerticalGrid(
                 columns = GridCells.Adaptive(130.dp),
+                state = favGridState,
                 contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                 horizontalArrangement = Arrangement.spacedBy(14.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),

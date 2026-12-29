@@ -50,7 +50,10 @@ android {
             if (file("../qa-debug.keystore").exists()) {
                 signingConfig = signingConfigs.getByName("debug")
             }
-            isMinifyEnabled = false
+            // 批次A：R8 混淆+资源收缩（keep 规则见 proguard-rules.pro，
+            // 三引擎 JNI/反射面已保；真机冒烟仍需验配对与三引擎）
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -87,7 +90,8 @@ dependencies {
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.foundation:foundation")
     implementation("androidx.compose.material3:material3")
-    implementation("androidx.compose.material:material-icons-extended")
+    // 批次A：只用 6 个首页图标，改本地 vector drawable（res/drawable/ic_home_*），
+    // 不再引入 material-icons-extended 整包
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
     implementation("com.squareup.okhttp3:okhttp:4.12.0")
     implementation("io.coil-kt:coil-compose:2.7.0")

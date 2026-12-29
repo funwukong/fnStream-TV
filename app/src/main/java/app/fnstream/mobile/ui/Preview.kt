@@ -208,7 +208,7 @@ fun DetailPreview(
             }
             else -> {
                 // 海报回退：海报链组件始终挂载，居中竖版
-                Box(Modifier.width(110.dp)) { Poster(item) }
+                Box(Modifier.width(110.dp)) { Poster(item, widthDp = 110) }
                 Column(
                     Modifier.fillMaxSize().padding(16.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,

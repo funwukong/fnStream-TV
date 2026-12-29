@@ -25,8 +25,9 @@ object TmdbFill {
     var handler: (suspend (MediaItem) -> TmdbMeta?)? = null
     @Volatile var keyProvider: (() -> String)? = null
 
-    private val cache = ConcurrentHashMap<String, TmdbMeta>()
-    private val negative = ConcurrentHashMap.newKeySet<String>()
+    // 批次A第6项：正/负缓存各上限 1000，长浏览内存可控
+    private val cache = TimedCache<String, TmdbMeta>(maxEntries = 1000)
+    private val negative = TimedCache<String, Boolean>(maxEntries = 1000)
     private val inflight = ConcurrentHashMap<String, Boolean>()
     @Volatile private var prefs: android.content.SharedPreferences? = null
 
@@ -39,18 +40,24 @@ object TmdbFill {
         if (prefs != null) return
         val p = context.getSharedPreferences("tmdb_fill", Context.MODE_PRIVATE)
         prefs = p
-        for ((k, v) in p.all) {
+        // 持久层只载入最近 1000 条，超出部分从 prefs 清掉防无限增长
+        val entries = p.all.entries.toList()
+        if (entries.size > 1000) {
+            val drop = entries.drop(1000).map { it.key }
+            p.edit().apply { drop.forEach { remove(it) } }.apply()
+        }
+        for ((k, v) in entries.take(1000)) {
             val s = v as? String ?: continue
             runCatching {
                 val o = JSONObject(s)
-                cache[k] = TmdbMeta(
+                cache.put(k, TmdbMeta(
                     o.optString("poster"), o.optString("backdrop"),
                     o.optString("overview"), o.optString("score"),
                     o.optDouble("confidence", 0.0), o.optInt("tmdb_id", 0),
                     o.optJSONArray("cast")?.let { a ->
                         List(a.length()) { a.optString(it) }
                     } ?: emptyList(),
-                )
+                ))
             }
         }
     }
@@ -59,7 +66,7 @@ object TmdbFill {
         item.displayTitle.lowercase() + "|" + item.year + "|" +
             if (item.isTv || item.numberOfSeasons > 0) "tv" else "movie"
 
-    fun cached(item: MediaItem): TmdbMeta? = cache[keyOf(item)]
+    fun cached(item: MediaItem): TmdbMeta? = cache.get(keyOf(item))
 
     suspend fun fill(item: MediaItem): TmdbMeta? {
         if (item.isAdult) {
@@ -68,8 +75,8 @@ object TmdbFill {
             return null
         }
         val key = keyOf(item)
-        cache[key]?.let { return it }
-        if (key in negative) return null
+        cache.get(key)?.let { return it }
+        if (negative.contains(key)) return null
         val h = handler ?: run {
             lastReason = "no_handler"; return null
         }
@@ -88,7 +95,7 @@ object TmdbFill {
                 }
             }
             if (meta != null && meta.poster.isNotEmpty()) {
-                cache[key] = meta
+                cache.put(key, meta)
                 okCount++
                 Diag.log("tmdb", "补全命中 ok=$okCount conf=${meta.confidence}")
                 prefs?.edit()?.putString(key, JSONObject()
@@ -102,12 +109,12 @@ object TmdbFill {
                     .toString())?.apply()
                 return meta
             }
-            negative += key
+            negative.put(key, true)
             failCount++
             Diag.log("tmdb", "补全未命中 fail=$failCount reason=$lastReason")
             return null
         } catch (e: Exception) {
-            negative += key
+            negative.put(key, true)
             failCount++
             lastReason = "error"
             Diag.log("tmdb", "补全失败 fail=$failCount err=${e.message.orEmpty().take(80)}")
@@ -122,7 +129,7 @@ object TmdbFill {
     fun noteReason(reason: String) { lastReason = reason }
 
     fun diagLine(): String =
-        "tmdb ok=$okCount fail=$failCount skip=$skipCount reason=$lastReason cache=${cache.size}"
+        "tmdb ok=$okCount fail=$failCount skip=$skipCount reason=$lastReason cache=${cache.size()}"
 }
 
 /**

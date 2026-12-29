@@ -73,6 +73,7 @@ import app.fnstream.mobile.core.LineChoice
 import app.fnstream.mobile.core.MediaItem
 import app.fnstream.mobile.core.PlaySession
 import app.fnstream.mobile.core.Session
+import app.fnstream.mobile.core.TimedCache
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 
@@ -143,6 +144,10 @@ fun PlayerScreen(
     }
     var boostSpeed by remember { mutableStateOf(false) }
     var preloadedGuid by remember { mutableStateOf("") }
+    // 批次A第4项：下一集预载结果缓存复用（8 分钟过期，播放地址可能带签名时效）
+    val preloadCache = remember {
+        TimedCache<String, PlaySession>(maxEntries = 4, ttlMs = 8 * 60_000L)
+    }
     var infoSpeedText by remember { mutableStateOf("") }
     fun engineName(): String =
         (if (playEngine == PlayEngine.EXO) {
@@ -214,7 +219,12 @@ fun PlayerScreen(
         error = ""
         buffering = true
         try {
-            val ps = api.playSession(session, guid, currentTitle, bitrate)
+            val cached = if (bitrate == 0L && guid == preloadedGuid) {
+                preloadCache.get(guid)
+            } else null
+            if (cached != null) preloadedGuid = ""
+            val ps = cached
+                ?: api.playSession(session, guid, currentTitle, bitrate)
             playSession = ps
             currentGuid = guid
             if (ps.title.isNotEmpty()) currentTitle = ps.title
@@ -431,7 +441,14 @@ fun PlayerScreen(
                 positionSec = nativeController.positionSec
             }
             tick++
-            if (tick % 20 == 0 && player.isPlaying) report()
+            // 批次A第4项：上报/跳片尾用统一播放状态，默认 MPV/IJK 也周期上报
+            val playingNow = if (playEngine == PlayEngine.EXO) {
+                player.isPlaying
+            } else {
+                nativeController.isPlaying
+            }
+            if (playEngine != PlayEngine.EXO) isPlaying = playingNow
+            if (tick % 20 == 0 && playingNow) report()
             // 无首帧超时：取流后 10 秒还没出画面，自动换线/换引擎
             if (!hasFirstFrame && error.isEmpty() && !loading &&
                 loadStartedAt > 0 &&
@@ -484,12 +501,12 @@ fun PlayerScreen(
                             api.playSession(
                                 session, nextEp.guid, nextEp.title, 0,
                             )
-                        }
+                        }.onSuccess { preloadCache.put(nextEp.guid, it) }
                     }
                 }
             }
             // 跳片尾：剩余<=设置秒数自动下一集
-            if (skipOutroSec > 0 && durationSec > 0 && player.isPlaying &&
+            if (skipOutroSec > 0 && durationSec > 0 && playingNow &&
                 durationSec - positionSec <= skipOutroSec &&
                 currentEpisode in 0 until episodes.lastIndex) {
                 val idx = currentEpisode + 1

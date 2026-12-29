@@ -95,14 +95,12 @@ object PosterMatch {
         return out
     }
 
-    /** 已匹配成功候选的进程内缓存：同片重进直接用成功地址。 */
-    private val matched = mutableMapOf<String, String>()
+    /** 已匹配成功候选的进程内缓存：同片重进直接用成功地址（上限 1000，批次A第6项）。 */
+    private val matched = TimedCache<String, String>(maxEntries = 1000)
 
-    @Synchronized
     fun rememberMatched(key: String, url: String) {
-        if (key.isNotEmpty()) matched[key] = url
+        if (key.isNotEmpty()) matched.put(key, url)
     }
 
-    @Synchronized
-    fun matchedFor(key: String): String? = matched[key]
+    fun matchedFor(key: String): String? = matched.get(key)
 }

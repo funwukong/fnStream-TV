@@ -17,10 +17,8 @@
             android:configChanges="orientation|screenSize|keyboardHidden|smallestScreenSize|screenLayout"
             android:exported="true"
             android:windowSoftInputMode="adjustResize">
-            <intent-filter>
-                <action android:name="android.intent.action.MAIN" />
-                <category android:name="android.intent.category.LAUNCHER" />
-            </intent-filter>
+            <!-- 批次A：去掉普通 LAUNCHER，只留 tv flavor 的
+                 LEANBACK_LAUNCHER，避免盒子桌面双入口 -->
         </activity>
     </application>
 </manifest>

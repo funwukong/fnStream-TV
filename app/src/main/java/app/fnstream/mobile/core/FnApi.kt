@@ -616,29 +616,51 @@ class FnApi(private val trustedFingerprint: (String) -> String?) {
             throw ApiException(ApiErrorKind.SERVER, "服务端未返回可播放的 media_guid")
         }
 
-        var lines: List<LineChoice> = emptyList()
-        try {
-            val streamBody = JSONObject().put("media_guid", mediaGuid)
-            val stream = sessionCall(session, "/v/api/v1/stream", "POST", streamBody)
-            lines = Parse.lines(stream)
-        } catch (e: ApiException) {
-            Diag.log("play", "取线路菜单失败 kind=${e.kind} msg=${e.message}")
+        // 批次A第3项：stream 与 play 都只依赖 media_guid，并行拉取；
+        // 各自失败语义不变（线路菜单可空、play 失败回退 media/range）。
+        val (lines, playResult) = coroutineScope {
+            val linesDef = async {
+                try {
+                    val streamBody = JSONObject()
+                        .put("media_guid", mediaGuid)
+                    val stream = sessionCall(
+                        session, "/v/api/v1/stream", "POST", streamBody
+                    )
+                    Parse.lines(stream)
+                } catch (e: ApiException) {
+                    Diag.log(
+                        "play",
+                        "取线路菜单失败 kind=${e.kind} msg=${e.message}",
+                    )
+                    emptyList()
+                }
+            }
+            val playDef = async {
+                val playBody = JSONObject()
+                    .put("media_guid", mediaGuid)
+                    .put("video_guid", videoGuid)
+                if (bitrate > 0) playBody.put("bitrate", bitrate)
+                try {
+                    val play = sessionCall(
+                        session, "/v/api/v1/play/play", "POST", playBody
+                    )
+                    val pd = play.optJSONObject("data")
+                    DevicePaths.resolve(
+                        session.base, pd?.optString("play_link"),
+                        session.mode,
+                    ) to pd?.optString("wrapper").orEmpty()
+                } catch (e: ApiException) {
+                    Diag.log(
+                        "play",
+                        "play/play 失败 kind=${e.kind}，回退 media/range",
+                    )
+                    "" to ""
+                }
+            }
+            linesDef.await() to playDef.await()
         }
-
-        val playBody = JSONObject()
-            .put("media_guid", mediaGuid)
-            .put("video_guid", videoGuid)
-        if (bitrate > 0) playBody.put("bitrate", bitrate)
-        var streamUrl = ""
-        var wrapper = ""
-        try {
-            val play = sessionCall(session, "/v/api/v1/play/play", "POST", playBody)
-            val pd = play.optJSONObject("data")
-            streamUrl = DevicePaths.resolve(session.base, pd?.optString("play_link"), session.mode)
-            wrapper = pd?.optString("wrapper").orEmpty()
-        } catch (e: ApiException) {
-            Diag.log("play", "play/play 失败 kind=${e.kind}，回退 media/range")
-        }
+        var streamUrl = playResult.first
+        var wrapper = playResult.second
         if (streamUrl.isEmpty()) {
             streamUrl = session.base.trimEnd('/') +
                 DevicePaths.mapPath(

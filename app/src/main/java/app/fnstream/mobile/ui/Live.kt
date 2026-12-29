@@ -87,6 +87,11 @@ import app.fnstream.mobile.core.SessionStore
 import app.fnstream.mobile.core.VodSubProbe
 import coil.compose.AsyncImage
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -98,10 +103,33 @@ import java.util.concurrent.TimeUnit
  * 拉取订阅文本（直播/点播共用）：只回文本，地址不记日志；
  * 限 8MB 防大文件撑爆，失败抛异常由界面明示。
  */
+/** 流式读并在超限时提前 abort，不整包进内存再判大小（批次A第5项）。 */
+private fun readLimited(
+    stream: java.io.InputStream,
+    maxBytes: Int,
+    label: String,
+): ByteArray {
+    val out = java.io.ByteArrayOutputStream()
+    val buf = ByteArray(64 * 1024)
+    var total = 0
+    while (true) {
+        val n = stream.read(buf)
+        if (n < 0) break
+        total += n
+        if (total > maxBytes) {
+            throw IllegalStateException(
+                "$label 文件过大（超过 ${maxBytes / 1024 / 1024}MB）"
+            )
+        }
+        out.write(buf, 0, n)
+    }
+    return out.toByteArray()
+}
+
 internal suspend fun fetchSubscriptionText(url: String): String =
     withContext(Dispatchers.IO) {
         val client = OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(20, TimeUnit.SECONDS)
             .followRedirects(true)
             .build()
@@ -114,9 +142,8 @@ internal suspend fun fetchSubscriptionText(url: String): String =
                 throw IllegalStateException("HTTP ${resp.code}")
             }
             val body = resp.body ?: throw IllegalStateException("空响应")
-            val bytes = body.bytes()
-            if (bytes.size > 8 * 1024 * 1024) {
-                throw IllegalStateException("订阅文件过大（超过 8MB）")
+            val bytes = body.byteStream().use {
+                readLimited(it, 8 * 1024 * 1024, "订阅")
             }
             String(bytes, Charsets.UTF_8)
         }
@@ -129,7 +156,7 @@ internal suspend fun fetchSubscriptionText(url: String): String =
 internal suspend fun fetchEpgText(url: String): String =
     withContext(Dispatchers.IO) {
         val client = OkHttpClient.Builder()
-            .connectTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(5, TimeUnit.SECONDS)
             .readTimeout(30, TimeUnit.SECONDS)
             .followRedirects(true)
             .build()
@@ -150,32 +177,90 @@ internal suspend fun fetchEpgText(url: String): String =
             } else {
                 raw
             }
-            val bytes = stream.use { it.readBytes() }
-            if (bytes.size > 24 * 1024 * 1024) {
-                throw IllegalStateException("EPG 文件过大（超过 24MB）")
+            val bytes = stream.use {
+                readLimited(it, 24 * 1024 * 1024, "EPG")
             }
             String(bytes, Charsets.UTF_8)
         }
     }
 
 internal object EpgCache {
-    private const val TTL_MS = 6 * 60 * 60 * 1000L
-    private val cache = mutableMapOf<String, Pair<Long, EpgData>>()
+    // 批次A第5/6项：最多 4 份 EPG、TTL 6 小时，解析移出主线程
+    private val cache = app.fnstream.mobile.core.TimedCache<String, EpgData>(
+        maxEntries = 4, ttlMs = 6 * 60 * 60 * 1000L,
+    )
 
     suspend fun load(url: String): EpgData {
-        val now = System.currentTimeMillis()
-        synchronized(cache) {
-            cache[url]?.let { (at, data) ->
-                if (now - at < TTL_MS) return data
-            }
+        cache.get(url)?.let { return it }
+        val text = fetchEpgText(url)
+        val data = withContext(Dispatchers.Default) {
+            EpgParser.parse(text)
         }
-        val data = EpgParser.parse(fetchEpgText(url))
-        synchronized(cache) { cache[url] = now to data }
+        cache.put(url, data)
         Diag.log(
             "epg",
             "EPG 解析完成，频道 ${data.byChannelId.size} 个",
         )
         return data
+    }
+}
+
+/** 一条直播订阅的拉取结果（频道+状态文案，顺序与订阅清单一致）。 */
+internal data class LiveSubResult(
+    val sub: DirectSub,
+    val channels: List<IptvChannel>,
+    val status: String,
+)
+
+/**
+ * 并行拉取启用的直播订阅（批次A第5项）：并发上限 4、单条失败不拖全部，
+ * 解析在 Default 线程；合并结果缓存 8 分钟，force 时绕过（手动刷新）。
+ * 首页直达与直播页共用同一份缓存。
+ */
+internal object LiveChannelCache {
+    private val cache = app.fnstream.mobile.core.TimedCache<
+        String, List<LiveSubResult>>(maxEntries = 2, ttlMs = 8 * 60_000L)
+
+    suspend fun load(
+        store: SessionStore,
+        force: Boolean = false,
+    ): List<LiveSubResult> {
+        val liveSubs = store.loadDirectSubs().filter {
+            it.enabled && it.kind == DirectSubKind.LIVE
+        }
+        if (liveSubs.isEmpty()) return emptyList()
+        val key = liveSubs.joinToString("|") { it.id + "@" + it.url }
+        if (!force) cache.get(key)?.let { return it }
+        val gate = Semaphore(4)
+        val results = coroutineScope {
+            liveSubs.map { sub ->
+                async {
+                    gate.withPermit {
+                        try {
+                            val text = fetchSubscriptionText(sub.url)
+                            val parsed = withContext(Dispatchers.Default) {
+                                IptvParser.parse(text)
+                            }
+                            LiveSubResult(
+                                sub, parsed,
+                                if (parsed.isEmpty()) {
+                                    "拉取成功但解析出 0 个频道"
+                                } else {
+                                    "${parsed.size} 个频道"
+                                },
+                            )
+                        } catch (e: Exception) {
+                            LiveSubResult(
+                                sub, emptyList(),
+                                "拉取失败：${e.message}",
+                            )
+                        }
+                    }
+                }
+            }.awaitAll()
+        }
+        cache.put(key, results)
+        return results
     }
 }
 
@@ -186,18 +271,10 @@ internal object EpgCache {
 internal suspend fun loadMergedLiveChannels(
     store: SessionStore,
 ): List<IptvChannel> {
-    val liveSubs = store.loadDirectSubs().filter {
-        it.enabled && it.kind == DirectSubKind.LIVE
-    }
-    if (liveSubs.isEmpty()) return emptyList()
-    val perSub = mutableListOf<Pair<DirectSub, List<IptvChannel>>>()
-    for (sub in liveSubs) {
-        val parsed = runCatching {
-            IptvParser.parse(fetchSubscriptionText(sub.url))
-        }.getOrDefault(emptyList())
-        perSub += sub to parsed
-    }
-    return DirectSubCodec.mergeLiveChannels(perSub)
+    val results = LiveChannelCache.load(store)
+    return DirectSubCodec.mergeLiveChannels(
+        results.map { it.sub to it.channels }
+    )
 }
 
 /** 一条直播订阅的拉取状态（只记名称/条数/状态，不记地址）。 */
@@ -227,7 +304,7 @@ fun LiveScreen(
     val backFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { backFocus.requestFocus() } }
 
-    suspend fun load() {
+    suspend fun load(force: Boolean = false) {
         val liveSubs = subs.filter {
             it.enabled && it.kind == DirectSubKind.LIVE
         }
@@ -238,23 +315,11 @@ fun LiveScreen(
         }
         loading = true
         error = ""
-        val perSub = mutableListOf<Pair<DirectSub, List<IptvChannel>>>()
-        val stats = mutableListOf<SubStatus>()
-        for (sub in liveSubs) {
-            try {
-                val parsed = IptvParser.parse(fetchSubscriptionText(sub.url))
-                perSub += sub to parsed
-                stats += SubStatus(
-                    sub.name,
-                    if (parsed.isEmpty()) "拉取成功但解析出 0 个频道" else "${parsed.size} 个频道",
-                )
-            } catch (e: Exception) {
-                perSub += sub to emptyList()
-                stats += SubStatus(sub.name, "拉取失败：${e.message}")
-            }
-        }
-        channels = DirectSubCodec.mergeLiveChannels(perSub)
-        statuses = stats
+        val results = LiveChannelCache.load(store, force)
+        channels = DirectSubCodec.mergeLiveChannels(
+            results.map { it.sub to it.channels }
+        )
+        statuses = results.map { SubStatus(it.sub.name, it.status) }
         if (channels.isEmpty()) {
             error = "启用的直播订阅没有可用频道，检查地址或到设置里测试拉取"
         }
@@ -290,6 +355,10 @@ fun LiveScreen(
                 color = TextSub,
             )
             Spacer(Modifier.weight(1f))
+            TvButton("刷新订阅", onClick = {
+                scope.launch { load(force = true) }
+            })
+            Spacer(Modifier.width(10.dp))
             TvButton("直接订阅设置", onClick = onOpenSettings)
         }
         if (statuses.isNotEmpty()) {
@@ -1823,7 +1892,9 @@ fun DirectSubsCard(store: SessionStore) {
             status = try {
                 val text = fetchSubscriptionText(sub.url)
                 if (sub.kind == DirectSubKind.LIVE) {
-                    val count = IptvParser.parse(text).size
+                    val count = withContext(Dispatchers.Default) {
+                        IptvParser.parse(text).size
+                    }
                     Diag.log("sub", "直播订阅测试 ${sub.name} 频道 $count")
                     "「${sub.name}」拉取成功，解析出 $count 个频道" +
                         if (sub.enabled) "，已计入直播合并列表" else "（当前停用，不计入直播列表）"

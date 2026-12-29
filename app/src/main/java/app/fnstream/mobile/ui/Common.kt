@@ -38,6 +38,7 @@ import androidx.compose.runtime.mutableIntStateOf
 import coil.request.ImageRequest
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -105,7 +106,7 @@ fun TvButton(
     enabled: Boolean = true,
     big: Boolean = false,
     focusRequester: androidx.compose.ui.focus.FocusRequester? = null,
-    icon: androidx.compose.ui.graphics.vector.ImageVector? = null,
+    icon: Int? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(if (big) 20.dp else 14.dp)
@@ -150,7 +151,7 @@ fun TvButton(
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             if (icon != null) {
                 androidx.compose.material3.Icon(
-                    icon,
+                    androidx.compose.ui.res.painterResource(icon),
                     contentDescription = text,
                     tint = fg,
                     modifier = Modifier.height(if (big) 36.dp else 22.dp),
@@ -318,22 +319,39 @@ object FocusMemory {
     var favoritesGuid: String = ""
 }
 
-/** 海报预加载下一屏（优化2）：提前 enqueue 后续海报进 Coil 缓存。 */
+/**
+ * 海报预加载下一屏（批次A第2项）：从当前可见末尾之后预加载 count 张，
+ * 而非永远前 24 张；解码尺寸与 Poster 同档，缓存键带尺寸档位互不覆盖。
+ * startIndex 由调用方按列表 layoutInfo 给出（可见末尾+1）。
+ */
 @Composable
-fun PreloadPosters(items: List<MediaItem>, count: Int = 24) {
+fun PreloadPosters(
+    items: List<MediaItem>,
+    count: Int = 24,
+    startIndex: () -> Int = { 0 },
+) {
     val context = LocalContext.current
     val loader = coil.compose.LocalImageLoader.current
-    val urls = items.take(count).map { it.poster }.filter { it.isNotEmpty() }
-    LaunchedEffect(urls) {
-        urls.forEach { url ->
-            loader.enqueue(
-                ImageRequest.Builder(context)
-                    .data(url)
-                    .size(600, 900)
-                    .diskCacheKey(url)
-                    .build()
-            )
-        }
+    val density = androidx.compose.ui.platform.LocalDensity.current.density
+    val w = app.fnstream.mobile.core.PosterSize.widthPx(130, density)
+    val h = app.fnstream.mobile.core.PosterSize.heightPx(w)
+    LaunchedEffect(items, w) {
+        androidx.compose.runtime.snapshotFlow { startIndex() }
+            .distinctUntilChanged()
+            .collect { start ->
+                items.drop(start.coerceAtLeast(0)).take(count)
+                    .map { it.poster }.filter { it.isNotEmpty() }
+                    .forEach { url ->
+                        loader.enqueue(
+                            ImageRequest.Builder(context)
+                                .data(url)
+                                .size(w, h)
+                                .memoryCacheKey(url + "#r0#" + w)
+                                .diskCacheKey(url + "#" + w + "x" + h)
+                                .build()
+                        )
+                    }
+            }
     }
 }
 
@@ -359,7 +377,7 @@ fun GlassBackground(content: @Composable () -> Unit) {
 }
 
 @Composable
-fun Poster(item: MediaItem, modifier: Modifier = Modifier) {
+fun Poster(item: MediaItem, modifier: Modifier = Modifier, widthDp: Int = 130) {
     Box(
         modifier = modifier
             .aspectRatio(2f / 3f)
@@ -422,12 +440,18 @@ fun Poster(item: MediaItem, modifier: Modifier = Modifier) {
             var state by remember(current, round) {
                 mutableStateOf<AsyncImagePainter.State>(AsyncImagePainter.State.Empty)
             }
+            val density =
+                androidx.compose.ui.platform.LocalDensity.current.density
+            val posterW =
+                app.fnstream.mobile.core.PosterSize.widthPx(widthDp, density)
+            val posterH =
+                app.fnstream.mobile.core.PosterSize.heightPx(posterW)
             AsyncImage(
                 model = ImageRequest.Builder(context)
                     .data(current)
-                    .size(600, 900)
-                    .memoryCacheKey(current + "#r" + round)
-                    .diskCacheKey(current)
+                    .size(posterW, posterH)
+                    .memoryCacheKey(current + "#r" + round + "#" + posterW)
+                    .diskCacheKey(current + "#" + posterW + "x" + posterH)
                     .build(),
                 contentDescription = item.displayTitle,
                 contentScale = ContentScale.Crop,
