@@ -1,0 +1,410 @@
+package app.fnstream.mobile.ui
+
+import android.content.Context
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.unit.dp
+
+/**
+ * 播放设置（照参考图）：播放引擎 / mpv.conf / gpu-next / vulkan /
+ * 渲染方式 Surface / 缩放比例 / 长按倍速 / 后台播放 / 预载设置 /
+ * User-Agent。
+ */
+object PlaybackPrefs {
+    private const val PREFS = "player_prefs"
+
+    private fun prefs(context: Context) =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun gpuNext(context: Context): Boolean =
+        prefs(context).getBoolean("mpv_gpu_next", false)
+
+    fun saveGpuNext(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean("mpv_gpu_next", on).apply()
+
+    fun vulkan(context: Context): Boolean =
+        prefs(context).getBoolean("mpv_vulkan", false)
+
+    fun saveVulkan(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean("mpv_vulkan", on).apply()
+
+    /** 渲染方式：目前只有 Surface（原生 SurfaceView / PlayerView）。 */
+    fun renderMode(context: Context): String =
+        prefs(context).getString("render_mode", "Surface") ?: "Surface"
+
+    /** 缩放比例：0原始 1填充 2拉伸。 */
+    fun scaleMode(context: Context): Int =
+        prefs(context).getInt("scale_mode", 0).coerceIn(0, 2)
+
+    fun saveScaleMode(context: Context, mode: Int) =
+        prefs(context).edit().putInt("scale_mode", mode.coerceIn(0, 2)).apply()
+
+    fun scaleLabel(mode: Int): String = when (mode) {
+        1 -> "填充"
+        2 -> "拉伸"
+        else -> "原始"
+    }
+
+    /** 长按倍速（倍），默认 3 倍。 */
+    fun longPressSpeed(context: Context): Float =
+        prefs(context).getFloat("long_press_speed", 3.0f)
+
+    fun saveLongPressSpeed(context: Context, speed: Float) =
+        prefs(context).edit().putFloat("long_press_speed", speed).apply()
+
+    /** 后台播放，默认开。 */
+    fun backgroundPlay(context: Context): Boolean =
+        prefs(context).getBoolean("background_play", true)
+
+    fun saveBackgroundPlay(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean("background_play", on).apply()
+
+    /** 预载：下一集预载开关与提前秒数。 */
+    fun preload(context: Context): Boolean =
+        prefs(context).getBoolean("preload_next", true)
+
+    fun savePreload(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean("preload_next", on).apply()
+
+    fun preloadSec(context: Context): Int =
+        prefs(context).getInt("preload_sec", 60)
+
+    fun savePreloadSec(context: Context, sec: Int) =
+        prefs(context).edit().putInt("preload_sec", sec).apply()
+
+    fun userAgent(context: Context): String =
+        prefs(context).getString("user_agent", "fnStream-TV/1.0.0")
+            ?.ifBlank { "fnStream-TV/1.0.0" } ?: "fnStream-TV/1.0.0"
+
+    fun saveUserAgent(context: Context, ua: String) =
+        prefs(context).edit().putString("user_agent", ua.trim()).apply()
+
+    /** mpv.conf 原文（每行 key=value，# 注释），MPV 引擎启动时套用。 */
+    fun mpvConf(context: Context): String =
+        prefs(context).getString("mpv_conf", "") ?: ""
+
+    fun saveMpvConf(context: Context, text: String) =
+        prefs(context).edit().putString("mpv_conf", text).apply()
+
+    /** 解析 mpv.conf 为选项表（纯逻辑可单测）。 */
+    fun parseMpvConf(text: String): Map<String, String> =
+        text.lines().mapNotNull { line ->
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) {
+                return@mapNotNull null
+            }
+            val idx = trimmed.indexOf('=')
+            if (idx <= 0) return@mapNotNull null
+            val key = trimmed.substring(0, idx).trim()
+            val value = trimmed.substring(idx + 1).trim()
+            if (key.isEmpty()) null else key to value
+        }.toMap()
+}
+
+/** 设置行（参考图形态）：整行绿底、左名右值、焦点白描边，OK 切换/打开。 */
+@Composable
+private fun SettingRow(
+    name: String,
+    value: String,
+    onClick: () -> Unit,
+) {
+    var focused by remember {
+        mutableStateOf(false)
+    }
+    Row(
+        Modifier
+            .fillMaxWidth()
+            .clip(
+                RoundedCornerShape(10.dp)
+            )
+            .background(
+                if (focused) {
+                    Color(0xFF0B6B3A)
+                } else {
+                    Color(0x66102E22)
+                }
+            )
+            .border(
+                if (focused) 3.dp else 0.dp,
+                if (focused) {
+                    Color.White
+                } else {
+                    Color.Transparent
+                },
+                RoundedCornerShape(10.dp),
+            )
+            .onFocusChanged {
+                focused = it.isFocused
+            }
+            .clickable { onClick() }
+            .padding(
+                horizontal = 18.dp, vertical = 14.dp,
+            ),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Text(
+            name, color = TextMain,
+            style = MaterialTheme
+                .typography.bodyLarge,
+            modifier = Modifier.weight(1f),
+        )
+        if (value.isNotEmpty()) {
+            Text(
+                value, color = TextMain,
+                style = MaterialTheme
+                    .typography.bodyLarge,
+            )
+        }
+    }
+}
+
+/**
+ * 播放设置卡（照参考图逐行）：播放引擎 MPV / mpv.conf / gpu-next 关 /
+ * vulkan 关 / 渲染方式 Surface / 缩放比例 原始 / 长按倍速 3 倍 /
+ * 后台播放 开 / 预载设置 / User-Agent。
+ */
+@Composable
+fun PlaybackSettingsCard() {
+    val context = LocalContext.current
+    var engine by remember {
+        mutableStateOf(EnginePrefs.load(context))
+    }
+    var decodeMode by remember {
+        mutableStateOf(DecodePrefs.load(context))
+    }
+    var gpuNext by remember {
+        mutableStateOf(PlaybackPrefs.gpuNext(context))
+    }
+    var vulkan by remember {
+        mutableStateOf(PlaybackPrefs.vulkan(context))
+    }
+    var scaleMode by remember {
+        mutableIntStateOf(
+            PlaybackPrefs.scaleMode(context)
+        )
+    }
+    var longSpeed by remember {
+        mutableStateOf(
+            PlaybackPrefs.longPressSpeed(context)
+        )
+    }
+    var background by remember {
+        mutableStateOf(
+            PlaybackPrefs.backgroundPlay(context)
+        )
+    }
+    var preload by remember {
+        mutableStateOf(PlaybackPrefs.preload(context))
+    }
+    var preloadSec by remember {
+        mutableIntStateOf(
+            PlaybackPrefs.preloadSec(context)
+        )
+    }
+    var showMpvConf by remember {
+        mutableStateOf(false)
+    }
+    var showUa by remember {
+        mutableStateOf(false)
+    }
+    var showPreload by remember {
+        mutableStateOf(false)
+    }
+    var mpvConfText by remember {
+        mutableStateOf(PlaybackPrefs.mpvConf(context))
+    }
+    var uaText by remember {
+        mutableStateOf(PlaybackPrefs.userAgent(context))
+    }
+    Column(
+        Modifier
+            .fillMaxWidth()
+            .glass(16.dp)
+            .padding(16.dp),
+        verticalArrangement =
+            Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            "播放设置", color = TextMain,
+            style = MaterialTheme
+                .typography.titleLarge,
+        )
+        SettingRow("播放引擎", engine.label) {
+            engine = engine.next()
+            EnginePrefs.save(context, engine)
+        }
+        SettingRow("mpv.conf", if (mpvConfText.isBlank()) "" else "已自定义") {
+            showMpvConf = true
+        }
+        SettingRow("gpu-next", if (gpuNext) "开" else "关") {
+            gpuNext = !gpuNext
+            PlaybackPrefs.saveGpuNext(context, gpuNext)
+        }
+        SettingRow("vulkan", if (vulkan) "开" else "关") {
+            vulkan = !vulkan
+            PlaybackPrefs.saveVulkan(context, vulkan)
+        }
+        SettingRow("渲染方式", PlaybackPrefs.renderMode(context)) {}
+        SettingRow("缩放比例", PlaybackPrefs.scaleLabel(scaleMode)) {
+            scaleMode = (scaleMode + 1) % 3
+            PlaybackPrefs.saveScaleMode(context, scaleMode)
+        }
+        SettingRow(
+            "长按倍速",
+            "${longSpeed.toInt()} 倍",
+        ) {
+            longSpeed = when (longSpeed) {
+                2.0f -> 3.0f
+                3.0f -> 4.0f
+                4.0f -> 1.5f
+                else -> 2.0f
+            }
+            PlaybackPrefs.saveLongPressSpeed(context, longSpeed)
+        }
+        SettingRow("后台播放", if (background) "开" else "关") {
+            background = !background
+            PlaybackPrefs.saveBackgroundPlay(context, background)
+        }
+        SettingRow(
+            "预载设置",
+            if (preload) "开 · 提前 ${preloadSec} 秒" else "关",
+        ) { showPreload = true }
+        SettingRow("User-Agent", uaText) { showUa = true }
+        SettingRow("解码模式", decodeMode.label) {
+            decodeMode = decodeMode.next()
+            DecodePrefs.save(context, decodeMode)
+        }
+        Text(
+            "三引擎 EXO/IJK/MPV 直播点播共用；gpu-next/vulkan/mpv.conf " +
+                "只对 MPV 生效；长按 OK 倍速播放、松开恢复。",
+            color = TextSub,
+            style = MaterialTheme
+                .typography.bodySmall,
+        )
+    }
+    if (showMpvConf) {
+        TvSheet(title = "mpv.conf", onDismiss = { showMpvConf = false }) {
+            Column(
+                verticalArrangement =
+                    Arrangement.spacedBy(12.dp),
+            ) {
+                Text(
+                    "每行 key=value，如 hwdec=mediacodec-copy、" +
+                        "cache=yes；MPV 引擎启动时套用，改后重进播放生效。",
+                    color = TextSub,
+                )
+                QrOutlinedTextField(
+                    value = mpvConfText,
+                    onValueChange = { mpvConfText = it },
+                    scanLabel = "mpv.conf",
+                    label = { Text("mpv.conf") },
+                    singleLine = false,
+                    modifier = Modifier
+                        .fillMaxWidth(),
+                )
+                Row(
+                    horizontalArrangement =
+                        Arrangement
+                            .spacedBy(12.dp),
+                ) {
+                    TvButton("保存", onClick = {
+                        PlaybackPrefs.saveMpvConf(context, mpvConfText)
+                        showMpvConf = false
+                    })
+                    TvButton("清空", onClick = {
+                        mpvConfText = ""
+                        PlaybackPrefs.saveMpvConf(context, "")
+                    })
+                    TvButton("取消", onClick = { showMpvConf = false })
+                }
+            }
+        }
+    }
+    if (showUa) {
+        TvSheet(title = "User-Agent", onDismiss = { showUa = false }) {
+            Column(
+                verticalArrangement =
+                    Arrangement.spacedBy(12.dp),
+            ) {
+                QrOutlinedTextField(
+                    value = uaText,
+                    onValueChange = { uaText = it },
+                    scanLabel = "User-Agent",
+                    label = {
+                        Text("User-Agent")
+                    },
+                    singleLine = true,
+                    modifier = Modifier
+                        .fillMaxWidth(),
+                )
+                Row(
+                    horizontalArrangement =
+                        Arrangement
+                            .spacedBy(12.dp),
+                ) {
+                    TvButton("保存", onClick = {
+                        PlaybackPrefs.saveUserAgent(context, uaText)
+                        uaText = PlaybackPrefs.userAgent(context)
+                        showUa = false
+                    })
+                    TvButton("恢复默认", onClick = {
+                        uaText = "fnStream-TV/1.0.0"
+                        PlaybackPrefs.saveUserAgent(context, uaText)
+                    })
+                    TvButton("取消", onClick = { showUa = false })
+                }
+            }
+        }
+    }
+    if (showPreload) {
+        TvSheet(title = "预载设置", onDismiss = { showPreload = false }) {
+            Column(
+                verticalArrangement =
+                    Arrangement.spacedBy(8.dp),
+            ) {
+                SettingRow(
+                    "预载下一集", if (preload) "开" else "关",
+                ) {
+                    preload = !preload
+                    PlaybackPrefs.savePreload(context, preload)
+                }
+                SettingRow("提前预载", "${preloadSec} 秒") {
+                    preloadSec = when (preloadSec) {
+                        30 -> 60
+                        60 -> 120
+                        120 -> 0
+                        else -> 30
+                    }
+                    PlaybackPrefs.savePreloadSec(context, preloadSec)
+                }
+                Text(
+                    "点播剩余时间到提前秒数时后台预取下一集播放地址，" +
+                        "切集更快；不预下载视频文件。",
+                    color = TextSub,
+                )
+                TvButton("完成", onClick = { showPreload = false })
+            }
+        }
+    }
+}

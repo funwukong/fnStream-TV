@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 局域网 NAS 常用 http://IP:5666，故允许明文；https 自签证书由应用内按主机指纹确认，不在此全放行。 -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
