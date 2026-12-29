@@ -20,11 +20,12 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
       - uses: gradle/actions/setup-gradle@v4
-      - name: 生成临时debug签名（CI专用，与原QA包签名不同）
+      - name: 解码固定正式签名（GitHub Secrets）
+        env:
+          FNSTREAM_KEYSTORE_BASE64: ${{ secrets.FNSTREAM_KEYSTORE_BASE64 }}
         run: |
-          keytool -genkeypair -v -keystore qa-debug.keystore -storepass android \
-            -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 \
-            -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          echo "$FNSTREAM_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/fnstream-release.keystore"
+          chmod 600 "$RUNNER_TEMP/fnstream-release.keystore"
       - name: 全部单元测试
         run: ./gradlew :app:testTvDebugUnitTest --console=plain
       - name: 统计测试数
@@ -41,7 +42,12 @@ jobs:
           print(line)
           with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as fh: fh.write(line+"\n\n")
           EOF
-      - name: 构建release APK
+      - name: 构建release APK（固定正式签名）
+        env:
+          FNSTREAM_KEYSTORE_FILE: ${{ runner.temp }}/fnstream-release.keystore
+          FNSTREAM_KEYSTORE_PASSWORD: ${{ secrets.FNSTREAM_KEYSTORE_PASSWORD }}
+          FNSTREAM_KEY_ALIAS: ${{ secrets.FNSTREAM_KEY_ALIAS }}
+          FNSTREAM_KEY_PASSWORD: ${{ secrets.FNSTREAM_KEY_PASSWORD }}
         run: ./gradlew :app:assembleTvRelease --console=plain
       - name: APK体积
         run: |
@@ -49,13 +55,13 @@ jobs:
           echo "APK=$APK"
           ls -l "$APK"
           SIZE=$(stat -c%s "$APK")
-          echo "批次A release APK: $SIZE bytes ($(basename $APK))" >> "$GITHUB_STEP_SUMMARY"
+          echo "固定签名 release APK: $SIZE bytes ($(basename $APK))" >> "$GITHUB_STEP_SUMMARY"
           sha256sum "$APK" >> "$GITHUB_STEP_SUMMARY"
-          mkdir -p dist && cp "$APK" dist/fnStream-TV-批次A-release.apk
+          mkdir -p dist && cp "$APK" dist/fnStream-TV-release.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: fnstream-tv-batchA-apk
-          path: dist/fnStream-TV-批次A-release.apk
+          name: fnstream-tv-release-apk
+          path: dist/fnStream-TV-release.apk
 
   baseline:
     name: 基线5801322 release体积
