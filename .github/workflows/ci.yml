@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: 批次A 单测+release构建
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+      - name: 生成临时debug签名（CI专用，与原QA包签名不同）
+        run: |
+          keytool -genkeypair -v -keystore qa-debug.keystore -storepass android \
+            -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 \
+            -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+      - name: 全部单元测试
+        run: ./gradlew :app:testTvDebugUnitTest --console=plain
+      - name: 统计测试数
+        if: always()
+        run: |
+          python3 - <<'EOF'
+          import glob, xml.etree.ElementTree as ET, os
+          t=f=e=s=0
+          for p in glob.glob('app/build/test-results/testTvDebugUnitTest/*.xml'):
+              r=ET.parse(p).getroot()
+              t+=int(r.get('tests',0)); f+=int(r.get('failures',0))
+              e+=int(r.get('errors',0)); s+=int(r.get('skipped',0))
+          line=f"单元测试: {t} 个, failures={f}, errors={e}, skipped={s}"
+          print(line)
+          with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as fh: fh.write(line+"\n\n")
+          EOF
+      - name: 构建release APK
+        run: ./gradlew :app:assembleTvRelease --console=plain
+      - name: APK体积
+        run: |
+          APK=$(ls app/build/outputs/apk/tv/release/*.apk | head -1)
+          echo "APK=$APK"
+          ls -l "$APK"
+          SIZE=$(stat -c%s "$APK")
+          echo "批次A release APK: $SIZE bytes ($(basename $APK))" >> "$GITHUB_STEP_SUMMARY"
+          sha256sum "$APK" >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p dist && cp "$APK" dist/fnStream-TV-批次A-release.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fnstream-tv-batchA-apk
+          path: dist/fnStream-TV-批次A-release.apk
+
+  baseline:
+    name: 基线5801322 release体积
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 58013221e05c3986d79e4e42528a734aee01e003
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: android-actions/setup-android@v3
+      - uses: gradle/actions/setup-gradle@v4
+      - name: 生成临时debug签名（与批次A同法，保证体积可比）
+        run: |
+          keytool -genkeypair -v -keystore qa-debug.keystore -storepass android \
+            -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 \
+            -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+      - name: 构建基线release APK
+        run: ./gradlew :app:assembleTvRelease --console=plain
+      - name: 基线APK体积
+        run: |
+          APK=$(ls app/build/outputs/apk/tv/release/*.apk | head -1)
+          ls -l "$APK"
+          SIZE=$(stat -c%s "$APK")
+          echo "基线(5801322) release APK: $SIZE bytes ($(basename $APK))" >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p dist && cp "$APK" dist/fnStream-TV-基线5801322-release.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fnstream-tv-baseline-apk
+          path: dist/fnStream-TV-基线5801322-release.apk
