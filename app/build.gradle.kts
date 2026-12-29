@@ -29,6 +29,19 @@ android {
             keyAlias = "androiddebugkey"
             keyPassword = "android"
         }
+        // 固定正式签名（2026-12-29 起全线统一）：CI 从 GitHub Secrets
+        // 解码 keystore 并以环境变量注入；本地可同样设环境变量复现。
+        // 密钥不入仓。证书 SHA-256:
+        // 083c1d4e3ddb2682e70162a34c4e6675156220514a2b04488eef3e5eff954611
+        create("release") {
+            val ksPath = System.getenv("FNSTREAM_KEYSTORE_FILE")
+            if (!ksPath.isNullOrBlank()) {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("FNSTREAM_KEYSTORE_PASSWORD")
+                keyAlias = System.getenv("FNSTREAM_KEY_ALIAS") ?: "fnstream"
+                keyPassword = System.getenv("FNSTREAM_KEY_PASSWORD")
+            }
+        }
     }
 
     flavorDimensions += "form"
@@ -45,9 +58,11 @@ android {
             versionNameSuffix = "-qa"
         }
         release {
-            // 本地存在 qa-debug.keystore 时用它签正式包（与 QA 同签名）；
-            // 密钥不入仓，公开克隆无密钥时产出未签名包需自行签名。
-            if (file("../qa-debug.keystore").exists()) {
+            // 优先固定正式签名（环境变量注入，CI Secrets）；
+            // 无环境变量时回退本地 qa-debug.keystore；都没有则未签名。
+            if (!System.getenv("FNSTREAM_KEYSTORE_FILE").isNullOrBlank()) {
+                signingConfig = signingConfigs.getByName("release")
+            } else if (file("../qa-debug.keystore").exists()) {
                 signingConfig = signingConfigs.getByName("debug")
             }
             // 批次A：R8 混淆+资源收缩（keep 规则见 proguard-rules.pro，
