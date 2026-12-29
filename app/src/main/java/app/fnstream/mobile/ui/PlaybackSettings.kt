@@ -140,9 +140,9 @@ private fun SettingRow(
             )
             .background(
                 if (focused) {
-                    Color(0xFF0B6B3A)
+                    Accent
                 } else {
-                    Color(0x66102E22)
+                    Color(0x661C1C22)
                 }
             )
             .border(

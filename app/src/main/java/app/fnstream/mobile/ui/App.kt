@@ -70,6 +70,8 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
 import coil.ImageLoader
+import coil.compose.AsyncImage
+import coil.request.ImageRequest
 import coil.compose.LocalImageLoader
 import app.fnstream.mobile.core.ApiErrorKind
 import app.fnstream.mobile.core.ApiException
@@ -699,7 +701,7 @@ private fun LoginScreen(
             error = "已取消信任该证书，未登录。确认是自己的 NAS 后，可重新操作再确认。"
         }
         AlertDialog(
-            containerColor = Color(0xE61A2836),
+            containerColor = Color(0xE6141418),
             shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp),
             onDismissRequest = { cancel() },
             title = { Text(if (mismatch) "证书域名与访问地址对不上" else "证书不受信任") },
@@ -759,8 +761,8 @@ private object HomeCache {
 }
 
 /**
- * TV 首页（参考 webhtv 大屏形态自研实现）：顶部一排大按钮
- * （点播/直播/搜索/收藏/连接/设置），下方最近观看海报行。
+ * TV 首页（影院深色风，1号效果图）：顶部导航
+ * （点播/直播/搜索/收藏/连接/设置）+ Hero 大横幅 + 最近观看海报行。
  * 冷启动首屏优先：先显大按钮骨架+缓存最近观看，后台预热
  * 媒体库与继续观看，不阻塞首屏。
  */
@@ -917,7 +919,7 @@ private fun HomeScreen(
             Text(error, color = Accent, maxLines = 2)
         }
         Spacer(Modifier.height(10.dp))
-        // 顶部一排大按钮：遥控左右，初始落点「点播」
+        // 顶部导航（影院风瘦身）：遥控左右，初始落点「点播」
         Row(
             Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(16.dp),
@@ -925,91 +927,124 @@ private fun HomeScreen(
             TvButton(
                 "点播",
                 icon = app.fnstream.mobile.R.drawable.ic_home_movie, onClick = onVod, big = true,
-                modifier = Modifier.weight(1f).height(92.dp),
+                modifier = Modifier.weight(1f).height(60.dp),
                 focusRequester = vodFocus,
             )
             TvButton(
                 "直播",
                 icon = app.fnstream.mobile.R.drawable.ic_home_live_tv, onClick = onLive, big = true,
-                modifier = Modifier.weight(1f).height(92.dp),
+                modifier = Modifier.weight(1f).height(60.dp),
             )
             TvButton(
                 "搜索",
                 icon = app.fnstream.mobile.R.drawable.ic_home_search, onClick = onSearch, big = true,
-                modifier = Modifier.weight(1f).height(92.dp),
+                modifier = Modifier.weight(1f).height(60.dp),
             )
             TvButton(
                 "收藏",
                 icon = app.fnstream.mobile.R.drawable.ic_home_star, onClick = onFavorites, big = true,
-                modifier = Modifier.weight(1f).height(92.dp),
+                modifier = Modifier.weight(1f).height(60.dp),
             )
             TvButton(
                 "连接",
                 icon = app.fnstream.mobile.R.drawable.ic_home_link, onClick = onConnect, big = true,
-                modifier = Modifier.weight(1f).height(92.dp),
+                modifier = Modifier.weight(1f).height(60.dp),
             )
             TvButton(
                 "设置",
                 icon = app.fnstream.mobile.R.drawable.ic_home_settings, onClick = onSettings, big = true,
-                modifier = Modifier.weight(1f).height(92.dp),
+                modifier = Modifier.weight(1f).height(60.dp),
             )
         }
-        Spacer(Modifier.height(12.dp))
-        Text(
-            "最近观看", color = TextMain,
-            style = MaterialTheme.typography.titleLarge,
-        )
-        Spacer(Modifier.height(6.dp))
-        when {
-            continueItems.isNotEmpty() -> LazyRow(
-                state = recentState,
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                // 留焦点放大余量：上下内边距防放大裁切
-                contentPadding = PaddingValues(horizontal = 6.dp, vertical = 8.dp),
-            ) {
-                items(continueItems, key = { it.guid }) { item ->
-                    // 与海报墙同规格：宽 130dp、竖版 2:3（0.2.1 缩放）
-                    Box(Modifier.width(130.dp)) {
-                        MediaCard(
-                            item,
-                            focusRequester = when {
-                                item.guid == neighborFocusGuid -> neighborFocus
-                                item.guid == FocusMemory.homeGuid -> recentFocus
-                                else -> null
-                            },
-                            onLongClick = { pendingDelete = item },
-                        ) {
-                            FocusMemory.homeGuid = item.guid
-                            onItem(item)
+        // Hero + 最近观看放进纵向懒列：小屏电视焦点下移自动滚动，
+        // 顶部导航固定，焦点路径 导航 -> Hero按钮 -> 海报行 完整可达。
+        LazyColumn(Modifier.weight(1f).fillMaxWidth()) {
+            item {
+                Spacer(Modifier.height(12.dp))
+                HomeHeroBanner(
+                    item = app.fnstream.mobile.core.HomeHero.pick(
+                        continueItems, HomeCache.libraryItems,
+                    ),
+                    loaded = loaded,
+                    onOpen = { hero ->
+                        FocusMemory.homeGuid = hero.guid
+                        onItem(hero)
+                    },
+                    onVod = onVod,
+                )
+                Spacer(Modifier.height(14.dp))
+                // 分区标题：红色小竖条 + 白字（效果图形态）
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Box(
+                        Modifier.width(4.dp).height(22.dp)
+                            .background(Accent, RoundedCornerShape(2.dp))
+                    )
+                    Spacer(Modifier.width(10.dp))
+                    Text(
+                        "最近观看", color = TextMain,
+                        style = MaterialTheme.typography.titleLarge,
+                    )
+                }
+                Spacer(Modifier.height(6.dp))
+                when {
+                    continueItems.isNotEmpty() -> LazyRow(
+                        state = recentState,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
+                        contentPadding = PaddingValues(
+                            horizontal = 6.dp, vertical = 8.dp,
+                        ),
+                    ) {
+                        items(continueItems, key = { it.guid }) { item ->
+                            Box(Modifier.width(130.dp)) {
+                                MediaCard(
+                                    item,
+                                    focusRequester = when {
+                                        item.guid == neighborFocusGuid ->
+                                            neighborFocus
+                                        item.guid == FocusMemory.homeGuid ->
+                                            recentFocus
+                                        else -> null
+                                    },
+                                    onLongClick = { pendingDelete = item },
+                                ) {
+                                    FocusMemory.homeGuid = item.guid
+                                    onItem(item)
+                                }
+                            }
                         }
                     }
-                }
-            }
-            !loaded -> Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
-                // 首屏骨架：缓存为空且后台未回时先占位，不白屏转圈
-                repeat(5) {
-                    Box(
-                        Modifier.width(130.dp).aspectRatio(2f / 3f).glass(16.dp),
-                        contentAlignment = Alignment.Center,
+                    !loaded -> Row(
+                        horizontalArrangement = Arrangement.spacedBy(14.dp),
                     ) {
-                        Text("加载中…", color = TextSub)
+                        repeat(5) {
+                            Box(
+                                Modifier.width(130.dp)
+                                    .aspectRatio(2f / 3f).glass(16.dp),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text("加载中…", color = TextSub)
+                            }
+                        }
+                    }
+                    else -> Column(
+                        verticalArrangement = Arrangement.spacedBy(14.dp),
+                    ) {
+                        Text("暂无最近观看，去点播挑一部吧。", color = TextSub)
+                        TvButton("去点播", onClick = onVod)
                     }
                 }
-            }
-            else -> Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Text("暂无最近观看，去点播挑一部吧。", color = TextSub)
-                TvButton("去点播", onClick = onVod)
+                if (deleteStatus.isNotEmpty()) {
+                    Spacer(Modifier.height(10.dp))
+                    Text(deleteStatus, color = Accent)
+                }
+                Text(
+                    "长按 OK 键可删除最近观看",
+                    color = TextSub,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+                Spacer(Modifier.height(16.dp))
             }
         }
-        if (deleteStatus.isNotEmpty()) {
-            Spacer(Modifier.height(10.dp))
-            Text(deleteStatus, color = Accent)
-        }
-        Text(
-            "长按 OK 键可删除最近观看",
-            color = TextSub,
-            style = MaterialTheme.typography.bodySmall,
-        )
     }
     pendingDelete?.let { target ->
         TvSheet(
@@ -1074,6 +1109,99 @@ private fun HomeScreen(
                     focusRequester = confirmFocus,
                 )
                 TvButton("取消", onClick = { pendingDelete = null })
+            }
+        }
+    }
+}
+
+/**
+ * 首页 Hero 大横幅（影院深色风）：最近观看第一项海报作背景，
+ * 左侧标题/元信息/简介+红色主按钮；无数据时品牌占位不空白。
+ * 背景图按横幅尺寸档解码（960x360），不拉原图，不拖首屏。
+ */
+@Composable
+private fun HomeHeroBanner(
+    item: MediaItem?,
+    loaded: Boolean,
+    onOpen: (MediaItem) -> Unit,
+    onVod: () -> Unit,
+) {
+    val shape = RoundedCornerShape(20.dp)
+    Box(
+        Modifier.fillMaxWidth().height(210.dp).clip(shape)
+            .background(Color(0xFF141418))
+            .border(1.dp, GlassBorder, shape),
+    ) {
+        if (item != null && item.poster.isNotEmpty()) {
+            AsyncImage(
+                model = ImageRequest.Builder(LocalContext.current)
+                    .data(item.poster)
+                    .size(960, 360)
+                    .memoryCacheKey(item.poster + "#hero960")
+                    .diskCacheKey(item.poster + "#hero960x360")
+                    .build(),
+                contentDescription = item.displayTitle,
+                contentScale = androidx.compose.ui.layout.ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+        }
+        // 左->右、底->上双渐变压暗，保证白字对比度
+        Box(
+            Modifier.fillMaxSize().background(
+                androidx.compose.ui.graphics.Brush.horizontalGradient(
+                    listOf(Color(0xE60B0B0F), Color(0x660B0B0F), Color.Transparent)
+                )
+            )
+        )
+        Box(
+            Modifier.fillMaxSize().background(
+                androidx.compose.ui.graphics.Brush.verticalGradient(
+                    listOf(Color.Transparent, Color(0xCC0B0B0F))
+                )
+            )
+        )
+        Column(
+            Modifier.align(Alignment.CenterStart)
+                .fillMaxWidth(0.62f).padding(horizontal = 28.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                "fnStream 精选", color = Accent,
+                style = MaterialTheme.typography.bodyLarge,
+            )
+            Text(
+                item?.displayTitle ?: "飞流 fnStream TV",
+                color = TextMain,
+                style = MaterialTheme.typography.headlineLarge,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            )
+            val meta = item?.let {
+                app.fnstream.mobile.core.HomeHero.metaLine(it)
+            }.orEmpty()
+            if (meta.isNotEmpty()) {
+                Text(meta, color = TextSub, maxLines = 1)
+            }
+            val overview = item?.overview.orEmpty()
+            Text(
+                when {
+                    overview.isNotEmpty() -> overview
+                    item != null -> "继续上次的观看，或进详情换线选集。"
+                    loaded -> "暂无最近观看，去点播挑一部，首页横幅会自动换上。"
+                    else -> "正在连接 NAS，马上就好…"
+                },
+                color = TextSub,
+                style = MaterialTheme.typography.bodyMedium,
+                maxLines = 2,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                if (item != null) {
+                    TvButton("▶ 继续观看", onClick = { onOpen(item) }, big = true)
+                    TvButton("更多信息", onClick = { onOpen(item) }, big = true)
+                } else {
+                    TvButton("去点播", onClick = onVod, big = true)
+                }
             }
         }
     }

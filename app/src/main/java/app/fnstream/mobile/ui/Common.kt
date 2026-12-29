@@ -52,21 +52,21 @@ import coil.compose.rememberAsyncImagePainter
 import androidx.compose.foundation.Image
 import app.fnstream.mobile.core.MediaItem
 
-// Liquid Glass 液态玻璃主题（池田拍板）：深色底+渐变光晕，半透明
-// 毛玻璃面+高光边缘+大圆角。性能降级：不用实时背景模糊（海报墙
-// 滚动必卡），以半透明渐变+1dp 高光描边模拟玻璃质感。
-val Bg = Color(0xFF06231A)
-val Surface = Color(0x66143D2C) // 半透明玻璃面
-val GlassBorder = Color(0x59FFFFFF) // 高光边缘
-val Accent = Color(0xFF3EE6A8)
-val TextMain = Color(0xFFF2F7FB)
-val TextSub = Color(0xFFA9BCCB)
+// 影院深色风（用户选定1号效果图）：深炭黑底+红色强调+白描边焦点，
+// Netflix/Disney+ 式大横幅与海报行。性能降级：不用实时背景模糊
+// （海报墙滚动必卡），以半透明深灰渐变+1dp 高光描边模拟层次。
+val Bg = Color(0xFF0B0B0F) // 深炭黑
+val Surface = Color(0x661C1C22) // 半透明深灰面
+val GlassBorder = Color(0x33FFFFFF) // 高光边缘
+val Accent = Color(0xFFE50914) // 影院红
+val TextMain = Color(0xFFFFFFFF)
+val TextSub = Color(0xFFB3B3B3) // 深炭底上对比度约 9:1
 
 val GlassBrush = androidx.compose.ui.graphics.Brush.linearGradient(
-    listOf(Color(0x59FFFFFF), Color(0x331E5C42), Color(0x1A0A2E22), Color(0x40FFFFFF))
+    listOf(Color(0x33FFFFFF), Color(0x3326262E), Color(0x1A141418), Color(0x26FFFFFF))
 )
 val SpecularBrush = androidx.compose.ui.graphics.Brush.linearGradient(
-    listOf(Color(0xE6FFFFFF), Color(0x33FFFFFF), Color(0x1A3EE6A8), Color(0x99FFFFFF))
+    listOf(Color(0xE6FFFFFF), Color(0x33FFFFFF), Color(0x1AE50914), Color(0x99FFFFFF))
 )
 
 /** 玻璃卡片修饰：半透明渐变+高光描边+大圆角。 */
@@ -76,7 +76,7 @@ fun Modifier.glass(radius: androidx.compose.ui.unit.Dp = 20.dp): Modifier =
         .border(1.2.dp, SpecularBrush, RoundedCornerShape(radius))
 
 /**
- * TV 遥控焦点强高亮：聚焦放大 1.05 + 4dp 亮绿强描边 + 高亮底色，
+ * TV 遥控焦点强高亮：聚焦放大 1.05 + 4dp 亮白强描边 + 红色高亮底，
  * 大屏远距离一眼可辨，不只细框。所有可聚焦元素统一走它或 TvButton。
  */
 @Composable
@@ -85,16 +85,16 @@ fun Modifier.tvFocus(radius: androidx.compose.ui.unit.Dp = 16.dp): Modifier {
     return this.onFocusChanged { focused = it.isFocused }
         .scale(if (focused) 1.05f else 1f)
         .background(
-            if (focused) Color(0x593EE6A8) else Color.Transparent,
+            if (focused) Color(0x33E50914) else Color.Transparent,
             RoundedCornerShape(radius),
         )
         .border(if (focused) 4.dp else 0.dp,
-            if (focused) Accent else Color.Transparent,
+            if (focused) Color.White else Color.Transparent,
             RoundedCornerShape(radius))
 }
 
 /**
- * TV 大按钮：聚焦时整块亮绿高亮底 + 深色字 + 4dp 白描边 + 放大，
+ * TV 大按钮：聚焦时整块影院红高亮底 + 白字 + 4dp 白描边 + 放大，
  * 未聚焦玻璃底。selected 为当前选中态（胶囊/线路/倍速等）。
  */
 @Composable
@@ -110,17 +110,17 @@ fun TvButton(
 ) {
     var focused by remember { mutableStateOf(false) }
     val shape = RoundedCornerShape(if (big) 20.dp else 14.dp)
-    // 焦点深绿底+白字+白描边强高亮（首页参考图形态）
+    // 焦点影院红底+白字+白描边强高亮（1号效果图形态）
     val bg = when {
         !enabled -> Color(0x33445555)
-        focused -> Color(0xFF0B6B3A)
-        selected -> Color(0xE6E8FFF3)
-        else -> Color(0x66102E22)
+        focused -> Accent
+        selected -> Color(0xE6FFFFFF)
+        else -> Color(0x661C1C22)
     }
     val fg = when {
         !enabled -> TextSub
         focused -> Color.White
-        selected -> Color(0xFF0B3D2A)
+        selected -> Color(0xFF141418)
         else -> TextMain
     }
     Box(
@@ -190,9 +190,9 @@ fun TvChip(
             .clip(shape)
             .background(
                 when {
-                    focused -> Color(0xFF0B6B3A)
-                    selected -> Color(0xE6E8FFF3)
-                    else -> Color(0x66102E22)
+                    focused -> Accent
+                    selected -> Color(0xE6FFFFFF)
+                    else -> Color(0x661C1C22)
                 }
             )
             .border(
@@ -214,7 +214,7 @@ fun TvChip(
     ) {
         Text(
             text,
-            color = if (focused) Color.White else if (selected) Color(0xFF06301F) else TextMain,
+            color = if (focused) Color.White else if (selected) Color(0xFF141418) else TextMain,
             style = MaterialTheme.typography.bodyLarge,
             maxLines = 1,
         )
@@ -238,7 +238,7 @@ fun TvRow(
             .fillMaxWidth()
             .scale(if (focused) 1.03f else 1f)
             .clip(shape)
-            .background(if (focused) Color(0xFF0B6B3A) else Color.Transparent)
+            .background(if (focused) Accent else Color.Transparent)
             .border(
                 if (focused) 4.dp else 0.dp,
                 if (focused) Color.White else Color.Transparent,
@@ -269,7 +269,7 @@ fun TvRow(
         if (sub.isNotEmpty()) {
             Text(
                 sub,
-                color = if (focused) Color(0xFFD8F5E4) else TextSub,
+                color = if (focused) Color(0xFFFFD7D9) else TextSub,
                 style = MaterialTheme.typography.bodySmall,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -293,7 +293,7 @@ fun TvSheet(
             Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(20.dp))
-                .background(Color(0xF214202E))
+                .background(Color(0xF2141418))
                 .border(1.dp, GlassBorder, RoundedCornerShape(20.dp))
                 .padding(20.dp),
         ) {
@@ -355,20 +355,19 @@ fun PreloadPosters(
     }
 }
 
-/** 全屏背景：深色底+双色光晕渐变，玻璃面在其上透出层次。 */
+/** 全屏背景：深炭黑底+低饱和红/灰光晕，影院暗场层次。 */
 @Composable
 fun GlassBackground(content: @Composable () -> Unit) {
-    Box(Modifier.fillMaxSize().background(Color(0xFF04150F))) {
-        // 多彩光晕透过半透明玻璃面：绿主调+青/紫/暖黄光斑
+    Box(Modifier.fillMaxSize().background(Bg)) {
+        // 只留两层光晕（原四层全屏 overdraw，批次A后顺带减负）：
+        // 左上影院红微光+右下冷灰，alpha 低不抢海报。
         listOf(
-            Triple(Color(0xFF18C97E), 0f, 0f),
-            Triple(Color(0xFF12B5D6), 900f, 500f),
-            Triple(Color(0xFF7C4DFF), 200f, 1500f),
-            Triple(Color(0xFFFFC24D), 1000f, 1900f),
+            Triple(Color(0xFFE50914), 0f, 0f),
+            Triple(Color(0xFF3A3A46), 1100f, 900f),
         ).forEach { (c, x, y) ->
             Box(Modifier.fillMaxSize().background(
                 androidx.compose.ui.graphics.Brush.radialGradient(
-                    colors = listOf(c.copy(alpha = 0.55f), Color.Transparent),
+                    colors = listOf(c.copy(alpha = 0.22f), Color.Transparent),
                     center = androidx.compose.ui.geometry.Offset(x, y), radius = 900f,
                 )))
         }
@@ -539,7 +538,7 @@ fun MediaCard(
             .glass(16.dp)
             .border(
                 if (focused) 4.dp else 0.dp,
-                if (focused) Accent else Color.Transparent,
+                if (focused) Color.White else Color.Transparent,
                 RoundedCornerShape(16.dp),
             )
             .onFocusChanged { focused = it.isFocused }
@@ -569,7 +568,7 @@ fun MediaCard(
                         .align(Alignment.TopStart)
                         .padding(6.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .background(Color(0xE6D81B60))
+                        .background(Color(0xE633333D))
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 )
             }
@@ -588,7 +587,7 @@ fun MediaCard(
                     .align(Alignment.BottomStart)
                     .padding(start = 6.dp, bottom = 52.dp)
                     .clip(RoundedCornerShape(6.dp))
-                    .background(Color(0xE60B6B3A))
+                    .background(Color(0xE6E50914))
                     .padding(horizontal = 6.dp, vertical = 2.dp),
             )
             // 标题条叠在海报底部（0.2.1 缩放：一屏两行，标题不另占高）：
@@ -598,7 +597,7 @@ fun MediaCard(
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .background(
-                        if (focused) Color(0xE60B6B3A) else Color(0xCC0A1F16)
+                        if (focused) Color(0xE67A0A12) else Color(0xCC0B0B0F)
                     )
                     .padding(horizontal = 8.dp, vertical = 5.dp),
             ) {
@@ -616,7 +615,7 @@ fun MediaCard(
                 if (sub.isNotEmpty()) {
                     Text(
                         sub,
-                        color = if (focused) Color(0xFFD8F5E4) else TextSub,
+                        color = if (focused) Color(0xFFFFD7D9) else TextSub,
                         style = MaterialTheme.typography.bodySmall,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -627,7 +626,7 @@ fun MediaCard(
                     Spacer(Modifier.height(3.dp))
                     Box(
                         Modifier.fillMaxWidth().height(3.dp)
-                            .background(Color(0xFF2A4A3A), RoundedCornerShape(2.dp))
+                            .background(Color(0xFF3A3A42), RoundedCornerShape(2.dp))
                     ) {
                         Box(
                             Modifier.fillMaxWidth(pct.toFloat()).height(3.dp)

@@ -789,7 +789,7 @@ fun PlayerScreen(
                 Column(
                     Modifier
                         .background(
-                            Color(0xCC14202E),
+                            Color(0xCC141418),
                             androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
                         )
                         .padding(horizontal = 20.dp, vertical = 14.dp),
@@ -859,7 +859,7 @@ fun PlayerScreen(
             Box(
                 Modifier
                     .fillMaxSize()
-                    .background(Color(0xB314202E))
+                    .background(Color(0xB3141418))
                     .padding(24.dp),
                 contentAlignment = Alignment.Center,
             ) {
@@ -886,7 +886,7 @@ fun PlayerScreen(
                 Row(
                     Modifier
                         .fillMaxWidth()
-                        .background(Color(0x8014202E))
+                        .background(Color(0x80141418))
                         .padding(horizontal = 8.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -904,7 +904,7 @@ fun PlayerScreen(
                 Column(
                     Modifier
                         .fillMaxWidth()
-                        .background(Color(0x8014202E))
+                        .background(Color(0x80141418))
                         .padding(horizontal = 16.dp, vertical = 8.dp)
                 ) {
                     Row(

@@ -180,7 +180,7 @@ fun DetailPreview(
             .background(Color.Black)
             .border(
                 if (focused) 4.dp else 2.dp,
-                if (focused) Accent else Color(0x99FFFFFF),
+                if (focused) Color.White else Color(0x99FFFFFF),
                 RoundedCornerShape(8.dp),
             )
             .onFocusChanged { focused = it.isFocused }

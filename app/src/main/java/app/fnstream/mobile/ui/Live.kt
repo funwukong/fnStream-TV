@@ -496,7 +496,7 @@ fun LiveCategoryItem(text: String, selected: Boolean, onClick: () -> Unit) {
         Text(
             text,
             color = when {
-                focused -> Color(0xFFFFD54F)
+                focused -> Accent
                 selected -> Accent
                 else -> Color.White
             },
@@ -543,7 +543,7 @@ fun LiveChannelRow(
     ) {
         Text(
             number.toString(),
-            color = if (focused) Color(0xFFFFD54F) else TextSub,
+            color = if (focused) Accent else TextSub,
             style = MaterialTheme.typography.bodyLarge,
             modifier = Modifier.width(56.dp),
         )
@@ -552,7 +552,7 @@ fun LiveChannelRow(
             color = when {
                 focused -> Color.White
                 current -> Accent
-                else -> Color(0xFFE8F0EC)
+                else -> Color(0xFFFFFFFF)
             },
             style = MaterialTheme.typography.bodyLarge,
             maxLines = 1,
@@ -592,7 +592,7 @@ fun LiveMenuButton(
     ) {
         Text(
             text,
-            color = if (accent) Color(0xFFFFD54F) else Color.White,
+            color = if (accent) Accent else Color.White,
             style = MaterialTheme.typography.bodyLarge,
             maxLines = 1,
         )
@@ -615,7 +615,7 @@ private fun ChannelCard(channel: IptvChannel, onClick: () -> Unit) {
             .glass(16.dp)
             .border(
                 if (focused) 4.dp else 0.dp,
-                if (focused) Accent else Color.Transparent,
+                if (focused) Color.White else Color.Transparent,
                 RoundedCornerShape(16.dp),
             )
             .onFocusChanged { focused = it.isFocused }
@@ -627,7 +627,7 @@ private fun ChannelCard(channel: IptvChannel, onClick: () -> Unit) {
         Box(
             Modifier.fillMaxWidth().aspectRatio(16f / 9f)
                 .clip(RoundedCornerShape(10.dp))
-                .background(Color(0x66102E22)),
+                .background(Color(0x661C1C22)),
             contentAlignment = Alignment.Center,
         ) {
             if (channel.logo.isNotEmpty()) {
@@ -1210,7 +1210,7 @@ fun LivePlayerScreen(
         }
         if (error.isNotEmpty()) {
             Box(
-                Modifier.fillMaxSize().background(Color(0xB314202E)).padding(24.dp),
+                Modifier.fillMaxSize().background(Color(0xB3141418)).padding(24.dp),
                 contentAlignment = Alignment.Center,
             ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
@@ -1248,7 +1248,7 @@ fun LivePlayerScreen(
                 Column(
                     Modifier
                         .clip(RoundedCornerShape(14.dp))
-                        .background(Color(0xCC14202E))
+                        .background(Color(0xCC141418))
                         .border(1.dp, GlassBorder, RoundedCornerShape(14.dp))
                         .padding(horizontal = 22.dp, vertical = 14.dp),
                 ) {
@@ -1291,7 +1291,7 @@ fun LivePlayerScreen(
                     Modifier
                         .fillMaxWidth(0.62f)
                         .clip(RoundedCornerShape(16.dp))
-                        .background(Color(0xE614202E))
+                        .background(Color(0xE6141418))
                         .border(1.dp, GlassBorder, RoundedCornerShape(16.dp))
                         .padding(horizontal = 22.dp, vertical = 16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -1318,7 +1318,7 @@ fun LivePlayerScreen(
                                         "${timeFmt.format(java.util.Date(current.startMs))}" +
                                         "–${timeFmt.format(java.util.Date(current.stopMs))}" +
                                         "  ${current.title}",
-                                    color = Color(0xFFFFD54F),
+                                    color = Accent,
                                     style = MaterialTheme.typography.titleMedium,
                                     maxLines = 2,
                                     overflow = TextOverflow.Ellipsis,
@@ -1392,7 +1392,7 @@ fun LivePlayerScreen(
                 Column(
                     Modifier
                         .clip(RoundedCornerShape(14.dp))
-                        .background(Color(0xCC14202E))
+                        .background(Color(0xCC141418))
                         .border(1.dp, GlassBorder, RoundedCornerShape(14.dp))
                         .padding(horizontal = 20.dp, vertical = 14.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -1450,7 +1450,7 @@ fun LivePlayerScreen(
         if (controlsVisible && error.isEmpty()) {
             Column(Modifier.fillMaxSize()) {
                 Row(
-                    Modifier.fillMaxWidth().background(Color(0x8014202E))
+                    Modifier.fillMaxWidth().background(Color(0x80141418))
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -1935,7 +1935,7 @@ fun DirectSubsCard(store: SessionStore) {
             Column(
                 Modifier.fillMaxWidth()
                     .clip(RoundedCornerShape(12.dp))
-                    .background(Color(0x33102E22))
+                    .background(Color(0x331C1C22))
                     .padding(12.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
