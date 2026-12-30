@@ -25,6 +25,7 @@ import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
+import app.fnstream.mobile.core.DecodePolicy
 
 /**
  * 播放设置（照参考图）：播放引擎 / mpv.conf / gpu-next / vulkan /
@@ -79,6 +80,69 @@ object PlaybackPrefs {
 
     fun saveBackgroundPlay(context: Context, on: Boolean) =
         prefs(context).edit().putBoolean("background_play", on).apply()
+
+    /** 直播 OSD 诊断（解码器/分辨率/live lag/判定），默认关。 */
+    fun osdDiag(context: Context): Boolean =
+        prefs(context).getBoolean("live_osd_diag", false)
+
+    fun saveOsdDiag(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean("live_osd_diag", on).apply()
+
+    /** 隧道模式（1.0.12）：默认开，黑屏自动关并拉黑本机。 */
+    fun tunnel(context: Context): Boolean =
+        prefs(context).getBoolean("tunnel_mode", true)
+
+    fun saveTunnel(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean("tunnel_mode", on).apply()
+
+    fun tunnelBlacklisted(context: Context): Boolean =
+        prefs(context).getBoolean("tunnel_blacklisted", false)
+
+    fun saveTunnelBlacklisted(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean("tunnel_blacklisted", on).apply()
+
+    /** 帧率仅无缝匹配，默认开。 */
+    fun frameRateSeamless(context: Context): Boolean =
+        prefs(context).getBoolean("frame_rate_seamless", true)
+
+    fun saveFrameRateSeamless(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean("frame_rate_seamless", on).apply()
+
+    fun ijkPreset(context: Context): DecodePolicy.IjkPreset =
+        DecodePolicy.IjkPreset.parse(
+            prefs(context).getString("ijk_live_preset", null)
+        )
+
+    fun saveIjkPreset(context: Context, preset: DecodePolicy.IjkPreset) =
+        prefs(context).edit().putString("ijk_live_preset", preset.name).apply()
+
+    fun softLoad(context: Context): DecodePolicy.SoftLoad =
+        DecodePolicy.SoftLoad.parse(
+            prefs(context).getString("soft_load", null)
+        )
+
+    fun saveSoftLoad(context: Context, load: DecodePolicy.SoftLoad) =
+        prefs(context).edit().putString("soft_load", load.name).apply()
+
+    /** 解码路径学习档案（不改用户引擎/硬软设置）。 */
+    fun decodePathRecords(
+        context: Context,
+    ): List<DecodePolicy.PathRecord> = DecodePolicy.decodeRecords(
+        prefs(context).getString("decode_path_records", "") ?: ""
+    )
+
+    fun saveDecodePathRecords(
+        context: Context, records: List<DecodePolicy.PathRecord>,
+    ) = prefs(context).edit()
+        .putString("decode_path_records", DecodePolicy.encodeRecords(records))
+        .apply()
+
+    /** 上一轮直播重缓冲次数，EXO 缓冲自动档用。 */
+    fun lastRebufferCount(context: Context): Int =
+        prefs(context).getInt("live_rebuffer_count", 0)
+
+    fun saveLastRebufferCount(context: Context, count: Int) =
+        prefs(context).edit().putInt("live_rebuffer_count", count).apply()
 
     /** 预载：下一集预载开关与提前秒数。 */
     fun preload(context: Context): Boolean =
@@ -142,13 +206,13 @@ private fun SettingRow(
                 if (focused) {
                     Accent
                 } else {
-                    Color(0x661C1C22)
+                    ThemeState.palette.chipBg
                 }
             )
             .border(
                 if (focused) 3.dp else 0.dp,
                 if (focused) {
-                    Color.White
+                    ThemeState.palette.focusBorder
                 } else {
                     Color.Transparent
                 },
@@ -164,14 +228,14 @@ private fun SettingRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(
-            name, color = TextMain,
+            name, color = if (focused) ThemeState.palette.focusFg else TextMain,
             style = MaterialTheme
                 .typography.bodyLarge,
             modifier = Modifier.weight(1f),
         )
         if (value.isNotEmpty()) {
             Text(
-                value, color = TextMain,
+                value, color = if (focused) ThemeState.palette.focusFg else TextMain,
                 style = MaterialTheme
                     .typography.bodyLarge,
             )
@@ -213,6 +277,21 @@ fun PlaybackSettingsCard() {
         mutableStateOf(
             PlaybackPrefs.backgroundPlay(context)
         )
+    }
+    var osdDiag by remember {
+        mutableStateOf(PlaybackPrefs.osdDiag(context))
+    }
+    var tunnel by remember {
+        mutableStateOf(PlaybackPrefs.tunnel(context))
+    }
+    var frameRate by remember {
+        mutableStateOf(PlaybackPrefs.frameRateSeamless(context))
+    }
+    var ijkPreset by remember {
+        mutableStateOf(PlaybackPrefs.ijkPreset(context))
+    }
+    var softLoad by remember {
+        mutableStateOf(PlaybackPrefs.softLoad(context))
     }
     var preload by remember {
         mutableStateOf(PlaybackPrefs.preload(context))
@@ -285,6 +364,27 @@ fun PlaybackSettingsCard() {
         SettingRow("后台播放", if (background) "开" else "关") {
             background = !background
             PlaybackPrefs.saveBackgroundPlay(context, background)
+        }
+        SettingRow("直播OSD诊断", if (osdDiag) "开" else "关") {
+            osdDiag = !osdDiag
+            PlaybackPrefs.saveOsdDiag(context, osdDiag)
+        }
+        SettingRow("隧道模式", if (tunnel) "开" else "关") {
+            tunnel = !tunnel
+            PlaybackPrefs.saveTunnel(context, tunnel)
+            if (tunnel) PlaybackPrefs.saveTunnelBlacklisted(context, false)
+        }
+        SettingRow("帧率无缝匹配", if (frameRate) "开" else "关") {
+            frameRate = !frameRate
+            PlaybackPrefs.saveFrameRateSeamless(context, frameRate)
+        }
+        SettingRow("IJK直播预设", ijkPreset.label) {
+            ijkPreset = ijkPreset.next()
+            PlaybackPrefs.saveIjkPreset(context, ijkPreset)
+        }
+        SettingRow("软解降负载", softLoad.label) {
+            softLoad = softLoad.next()
+            PlaybackPrefs.saveSoftLoad(context, softLoad)
         }
         SettingRow(
             "预载设置",

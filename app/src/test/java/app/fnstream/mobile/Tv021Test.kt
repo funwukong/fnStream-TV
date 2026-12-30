@@ -20,17 +20,18 @@ class Tv021Test {
 
     @Test
     fun posterGridTwoRowsAt1080p() {
-        // 1080p density2：宽 960 - 页边距 56 - 网格内边距 16 = 888
+        // 1.0.6 每行 5 个：宽 960 - 页边距 56 - 网格内边距 20 = 884
+        assertEquals(5, TvScale.POSTER_COLUMNS)
         val cols = TvScale.gridColumns(
-            888, TvScale.POSTER_MIN_WIDTH_DP, TvScale.POSTER_GAP_H_DP,
+            884, TvScale.POSTER_MIN_WIDTH_DP, TvScale.POSTER_GAP_H_DP,
         )
-        assertEquals(6, cols)
+        assertEquals(5, cols)
         val colWidth = TvScale.gridColumnWidthDp(
-            888, TvScale.POSTER_MIN_WIDTH_DP, TvScale.POSTER_GAP_H_DP,
+            884, TvScale.POSTER_MIN_WIDTH_DP, TvScale.POSTER_GAP_H_DP,
         )
-        assertTrue("列宽应在 130-145，实际 $colWidth", colWidth in 130..145)
-        // 网格可用高约 430dp（540 - 顶栏/胶囊/边距约 110）
-        assertEquals(2, TvScale.visiblePosterRows(430, colWidth))
+        assertTrue("列宽应在 155-170，实际 $colWidth", colWidth in 155..170)
+        // 5 列大海报一屏一整行+第二行露头（几何必然）
+        assertEquals(1, TvScale.visiblePosterRows(430, colWidth))
         // 旧规格 190dp 一屏只有一行
         assertEquals(1, TvScale.visiblePosterRows(430, 190))
     }
@@ -44,7 +45,7 @@ class Tv021Test {
 
     @Test
     fun focusScaleOverflowWithinGap() {
-        val cardH = TvScale.posterCardHeightDp(136)
+        val cardH = TvScale.posterCardHeightDp(162)
         val overflow = cardH * (TvScale.FOCUS_SCALE - 1f) / 2f
         assertTrue(overflow <= TvScale.POSTER_GAP_V_DP)
     }

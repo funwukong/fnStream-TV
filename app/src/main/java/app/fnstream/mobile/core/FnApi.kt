@@ -394,6 +394,31 @@ class FnApi(private val trustedFingerprint: (String) -> String?) {
         }
     }
 
+    /**
+     * fpk 电视直播对接：GET /v/api/ext/device/zhibo/channels
+     * （设备配对令牌，NAS 测活只出活线，分类动态、顺序稳定）。
+     * 原生登录模式无设备令牌，明示需设备配对，不假装有数据。
+     */
+    suspend fun zhiboChannels(session: Session): ZhiboResult {
+        if (session.mode != SessionMode.DEVICE) {
+            throw ApiException(
+                ApiErrorKind.DEVICE_EXPIRED,
+                "飞流直播需设备配对连接 NAS，当前不是配对模式",
+            )
+        }
+        val root = call(
+            session.base, "/v/api/ext/device/zhibo/channels",
+            "GET", session.token, null, mode = SessionMode.DEVICE,
+        )
+        val result = ZhiboParser.parseObject(root)
+        Diag.log(
+            "zhibo",
+            "飞流直播频道线 ${result.channels.size} 条，" +
+                "分类 ${result.categories.size} 个",
+        )
+        return result
+    }
+
     // mediadb/list 单飞：启动校验/首页/下拉刷新并发同请求只发
     // 一次，不连发重试放大网关拥塞（真机 11:33-11:34 连发超时）。
     private var librariesInflight: Pair<String, Deferred<List<Library>>>? = null

@@ -154,6 +154,32 @@ class SessionStore(context: Context) {
         prefs.edit().putString(KEY_HIDDEN_RECENT, next.joinToString("\n")).apply()
     }
 
+    /** fpk 飞流直播偏好：单独库勾选/合并互切/动态分类隐藏，持久化。 */
+    fun loadZhiboPrefs(): ZhiboPrefs = ZhiboPrefs(
+        enabled = prefs.getBoolean(KEY_ZHIBO_ENABLED, true),
+        mode = if (prefs.getString(KEY_ZHIBO_MODE, "") == "switch") {
+            LiveSourceMode.SWITCH
+        } else {
+            LiveSourceMode.MERGE
+        },
+        hiddenCategories = (prefs.getString(KEY_ZHIBO_HIDDEN_CATS, "") ?: "")
+            .split("\n").filter { it.isNotBlank() }.toSet(),
+    )
+
+    fun saveZhiboPrefs(prefsValue: ZhiboPrefs) {
+        prefs.edit()
+            .putBoolean(KEY_ZHIBO_ENABLED, prefsValue.enabled)
+            .putString(
+                KEY_ZHIBO_MODE,
+                if (prefsValue.mode == LiveSourceMode.SWITCH) "switch" else "merge",
+            )
+            .putString(
+                KEY_ZHIBO_HIDDEN_CATS,
+                prefsValue.hiddenCategories.joinToString("\n"),
+            )
+            .apply()
+    }
+
     fun clearSession() {
         prefs.edit().remove(KEY_SESSION).apply()
     }
@@ -224,6 +250,9 @@ class SessionStore(context: Context) {
         const val KEY_LAST_LIVE_NAME = "last_live_name"
         const val KEY_LAST_LIVE_LINE = "last_live_line"
         const val KEY_HIDDEN_RECENT = "hidden_recent"
+        const val KEY_ZHIBO_ENABLED = "zhibo_enabled"
+        const val KEY_ZHIBO_MODE = "zhibo_mode"
+        const val KEY_ZHIBO_HIDDEN_CATS = "zhibo_hidden_cats"
     }
 }
 

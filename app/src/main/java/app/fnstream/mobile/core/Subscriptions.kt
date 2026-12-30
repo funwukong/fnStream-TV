@@ -71,7 +71,7 @@ object DirectSubCodec {
                     if (seen.add(ch.name + "\n" + ch.url)) out += ch
                 }
             }
-        return out
+        return borrowChannelLogos(out)
     }
 }
 

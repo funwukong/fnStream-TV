@@ -52,6 +52,34 @@ import app.fnstream.mobile.core.Session
 import kotlinx.coroutines.delay
 
 /**
+ * 1.0.6 预览无缝转全屏交接：预览播放器+取流结果+进度交给全屏页
+ * 复用同一 ExoPlayer，不重新取流不重新缓冲；返回详情再交回预览。
+ * 只持有当前一条，guid 不符即释放旧的。
+ */
+object PreviewHandoff {
+    var guid: String = ""
+    var player: ExoPlayer? = null
+    var session: app.fnstream.mobile.core.PlaySession? = null
+    fun store(
+        g: String, p: ExoPlayer,
+        s: app.fnstream.mobile.core.PlaySession?,
+    ) {
+        if (player != null && player !== p) {
+            runCatching { player?.release() }
+        }
+        guid = g; player = p; session = s
+    }
+    fun peek(g: String): Triple<ExoPlayer, app.fnstream.mobile.core.PlaySession?, Double>? {
+        val p = player ?: return null
+        if (guid != g) return null
+        return Triple(p, session, p.currentPosition / 1000.0)
+    }
+    fun clear(p: ExoPlayer) {
+        if (player === p) { player = null; session = null; guid = "" }
+    }
+}
+
+/**
  * 详情左上预览窗（参考 webhtv 形态自研）：可直达播放的条目自动
  * 静音低清预览（限 854x480），右下角显示实测网速
  * （TrafficStats 本应用接收字节差，测不到就不显示，不造假）；
@@ -74,8 +102,21 @@ fun DetailPreview(
     var speedText by remember(item.guid) { mutableStateOf("") }
     var focused by remember { mutableStateOf(false) }
     var decoderName by remember(item.guid) { mutableStateOf("") }
+    var handedOff by remember(item.guid) { mutableStateOf(false) }
+    var previewSession by remember(item.guid) {
+        mutableStateOf<app.fnstream.mobile.core.PlaySession?>(null)
+    }
     val decodeMode = remember { DecodePrefs.load(context) }
     val player = remember(item.guid) {
+        // 返回详情时取回交接的同一播放器（缓冲/进度还在）
+        PreviewHandoff.peek(item.guid)?.first?.also {
+            previewSession = PreviewHandoff.session
+            it.volume = 0f
+            it.trackSelectionParameters =
+                it.trackSelectionParameters.buildUpon()
+                    .setMaxVideoSize(854, 480).build()
+            if (!it.isPlaying) it.play()
+        } ?: run {
         val dataSourceFactory = OkHttpDataSource.Factory(
             api.playerClient(session)
         ).setUserAgent(FnApi.USER_AGENT)
@@ -89,6 +130,7 @@ fun DetailPreview(
                     .setMaxVideoSize(854, 480) // 低清预览省带宽
                     .build()
             }
+        }
     }
 
     DisposableEffect(item.guid) {
@@ -116,7 +158,10 @@ fun DetailPreview(
         onDispose {
             player.removeListener(listener)
             player.removeAnalyticsListener(analytics)
-            player.release()
+            if (!handedOff) {
+                PreviewHandoff.clear(player)
+                player.release()
+            }
         }
     }
 
@@ -125,9 +170,17 @@ fun DetailPreview(
             state = "poster"
             return@LaunchedEffect
         }
+        if (previewSession != null &&
+            player.currentMediaItem != null
+        ) {
+            // 交回的播放器已在播同一线路，不重新取流
+            state = "playing"
+            return@LaunchedEffect
+        }
         state = "loading"
         try {
             val ps = api.playSession(session, item.guid, item.displayTitle)
+            previewSession = ps
             val builder = ExoMediaItem.Builder().setUri(ps.streamUrl)
             if (ps.wrapper.equals("HLS", true) ||
                 ps.streamUrl.contains(".m3u8") ||
@@ -184,7 +237,13 @@ fun DetailPreview(
                 RoundedCornerShape(8.dp),
             )
             .onFocusChanged { focused = it.isFocused }
-            .clickable { onPlayFull() },
+            .clickable {
+                if (state == "playing" || state == "loading") {
+                    handedOff = true
+                    PreviewHandoff.store(item.guid, player, previewSession)
+                }
+                onPlayFull()
+            },
         contentAlignment = Alignment.Center,
     ) {
         when (state) {

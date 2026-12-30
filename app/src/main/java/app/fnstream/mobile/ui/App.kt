@@ -4,6 +4,8 @@ import android.os.Build
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.focusable
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.KeyEventType
@@ -110,6 +112,8 @@ sealed interface Screen {
         val title: String,
         val episodes: List<MediaItem> = emptyList(),
         val episodeIndex: Int = -1,
+        // 短剧判定上下文：详情条目的库/分类/站源/genres 等实际字段
+        val contextHints: List<String> = emptyList(),
     ) : Screen
     data object Settings : Screen
     data object Favorites : Screen
@@ -117,15 +121,25 @@ sealed interface Screen {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun FnApp(store: SessionStore, api: FnApi) {
-    var session by remember { mutableStateOf(store.loadSession()) }
+fun FnApp(
+    store: SessionStore,
+    api: FnApi,
+    // 启动优化（1.0.1）：会话解密/上次页面/最近缓存/隐藏集/ImageLoader
+    // 已在首帧壳显示期间由 IO 线程预加载，首帧组合不再同步读盘解密。
+    initialSession: Session?,
+    initialLastScreen: String,
+    initialRecent: List<MediaItem>,
+    initialHidden: Set<String>,
+    initialImageLoader: ImageLoader,
+) {
+    var session by remember { mutableStateOf(initialSession) }
     // 设备令牌失效提示：保留已保存会话（不清数据），回登录页引导重新配对。
     var loginNotice by remember { mutableStateOf("") }
     val stack = remember {
         // 启动直达记住上次页面（优化9）：上次停在点播/直播/搜索/
         // 收藏/连接/设置则直达该页（栈底保留首页，返回回首页）；
         // 服务器由已保存会话记住。详情/播放不恢复（无上下文）。
-        val last = if (session != null) store.loadLastScreen() else ""
+        val last = if (session != null) initialLastScreen else ""
         val restored: Screen? = when (last) {
             "vod" -> Screen.Vod
             "live" -> Screen.Live
@@ -158,6 +172,8 @@ fun FnApp(store: SessionStore, api: FnApi) {
     }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    // 1.0.7 主题持久化：首帧组合前读回上次选择
+    remember { ThemeState.init(context); true }
     // 冷启动首屏可交互计时：首帧后标记，设置/诊断显示
     LaunchedEffect(Unit) {
         androidx.compose.runtime.withFrameNanos { }
@@ -196,24 +212,14 @@ fun FnApp(store: SessionStore, api: FnApi) {
     BackHandler(enabled = stack.size > 1) { pop() }
 
     val imageLoader = remember(session) {
+        if (session == initialSession) {
+            return@remember initialImageLoader
+        }
         val s = session
-        val client = if (s != null) api.posterClient(s)
-        else okhttp3.OkHttpClient()
-        ImageLoader.Builder(context)
-            .okHttpClient(client)
-            // 海报磁盘+内存缓存显式开：服务端成功图 max-age=86400，
-            // 占位图 no-cache 不会被钉住；重进海报墙不重复回源。
-            .memoryCache {
-                coil.memory.MemoryCache.Builder(context)
-                    .maxSizePercent(0.25).build()
-            }
-            .diskCache {
-                coil.disk.DiskCache.Builder()
-                    .directory(context.cacheDir.resolve("poster_cache"))
-                    .maxSizeBytes(128L * 1024 * 1024).build()
-            }
-            .respectCacheHeaders(true)
-            .build()
+        buildPosterImageLoader(
+            context,
+            if (s != null) api.posterClient(s) else okhttp3.OkHttpClient(),
+        )
     }
 
     CompositionLocalProvider(LocalImageLoader provides imageLoader) {
@@ -250,13 +256,15 @@ fun FnApp(store: SessionStore, api: FnApi) {
                             session = s,
                             api = api,
                             store = store,
+                            initialRecent = initialRecent,
+                            initialHidden = initialHidden,
                             onVod = { push(Screen.Vod) },
                             onLive = {
                                 // 首页进直播直接播放上回频道/线路；
                                 // 无记录播第一个，无订阅去直播页添加。
                                 scope.launch {
                                     val channels = runCatching {
-                                        loadMergedLiveChannels(store)
+                                        loadMergedLiveChannels(store, s, api)
                                     }.getOrDefault(emptyList())
                                     if (channels.isEmpty()) {
                                         push(Screen.Live)
@@ -305,6 +313,8 @@ fun FnApp(store: SessionStore, api: FnApi) {
                 }
                 is Screen.Live -> LiveScreen(
                     store = store,
+                    session = session,
+                    api = api,
                     onBack = { pop() },
                     onPlayChannel = { channels, index ->
                         push(Screen.LivePlayer(channels, index))
@@ -348,18 +358,27 @@ fun FnApp(store: SessionStore, api: FnApi) {
                         session = s, api = api, item = screen.item,
                         onBack = { pop() },
                         onItem = { push(Screen.Detail(it)) },
-                        onPlay = { guid, title, episodes, index ->
-                            push(Screen.Player(guid, title, episodes, index))
+                        onPlay = { guid, title, episodes, index, hints ->
+                            push(
+                                Screen.Player(
+                                    guid, title, episodes, index, hints,
+                                )
+                            )
                         },
                     )
                 }
                 is Screen.Player -> session?.let { s ->
+                    val handoff = PreviewHandoff.peek(screen.itemGuid)
                     PlayerScreen(
                         session = s, api = api,
                         itemGuid = screen.itemGuid,
                         title = screen.title,
                         episodes = screen.episodes,
                         episodeIndex = screen.episodeIndex,
+                        contextHints = screen.contextHints,
+                        initialSession = handoff?.second,
+                        initialPositionSec = handoff?.third ?: -1.0,
+                        reusePlayer = handoff?.first,
                         onBack = { pop() },
                     )
                 }
@@ -701,7 +720,9 @@ private fun LoginScreen(
             error = "已取消信任该证书，未登录。确认是自己的 NAS 后，可重新操作再确认。"
         }
         AlertDialog(
-            containerColor = Color(0xE6141418),
+            containerColor = ThemeState.palette.sheetBg,
+            titleContentColor = TextMain,
+            textContentColor = TextMain,
             shape = androidx.compose.foundation.shape.RoundedCornerShape(24.dp),
             onDismissRequest = { cancel() },
             title = { Text(if (mismatch) "证书域名与访问地址对不上" else "证书不受信任") },
@@ -771,6 +792,8 @@ private fun HomeScreen(
     session: Session,
     api: FnApi,
     store: SessionStore,
+    initialRecent: List<MediaItem> = emptyList(),
+    initialHidden: Set<String> = emptySet(),
     onVod: () -> Unit,
     onLive: () -> Unit,
     onItem: (MediaItem) -> Unit,
@@ -781,11 +804,11 @@ private fun HomeScreen(
     onAuthExpired: (ApiException) -> Unit,
 ) {
     var libraries by remember { mutableStateOf(HomeCache.libraries) }
-    var hiddenRecent by remember { mutableStateOf(store.loadHiddenRecent()) }
+    var hiddenRecent by remember { mutableStateOf(initialHidden) }
     var continueItems by remember {
         mutableStateOf(
-            HomeCache.continueItems.ifEmpty { store.loadRecentCache() }
-                .filter { it.guid !in store.loadHiddenRecent() }
+            HomeCache.continueItems.ifEmpty { initialRecent }
+                .filter { it.guid !in initialHidden }
         )
     }
     var pendingDelete by remember { mutableStateOf<MediaItem?>(null) }
@@ -852,6 +875,9 @@ private fun HomeScreen(
             }
             loaded = true
             error = ""
+            Startup.markStage(
+                "首页数据到", android.os.SystemClock.elapsedRealtime(),
+            )
         } catch (e: ApiException) {
             loaded = true
             if (e.kind == ApiErrorKind.AUTH_EXPIRED ||
@@ -861,7 +887,19 @@ private fun HomeScreen(
         }
     }
 
-    LaunchedEffect(Unit) { load() }
+    LaunchedEffect(Unit) {
+        // 隐藏集首帧用预加载值，后台刷新防收藏页删除后首页残留
+        val freshHidden = withContext(Dispatchers.IO) {
+            store.loadHiddenRecent()
+        }
+        if (freshHidden != hiddenRecent) {
+            hiddenRecent = freshHidden
+            continueItems = continueItems.filter {
+                it.guid !in freshHidden
+            }
+        }
+        load()
+    }
 
     PreloadPosters(continueItems) {
         (recentState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1) + 1
@@ -927,33 +965,33 @@ private fun HomeScreen(
             TvButton(
                 "点播",
                 icon = app.fnstream.mobile.R.drawable.ic_home_movie, onClick = onVod, big = true,
-                modifier = Modifier.weight(1f).height(60.dp),
+                modifier = Modifier.weight(1f).height(96.dp),
                 focusRequester = vodFocus,
             )
             TvButton(
                 "直播",
                 icon = app.fnstream.mobile.R.drawable.ic_home_live_tv, onClick = onLive, big = true,
-                modifier = Modifier.weight(1f).height(60.dp),
+                modifier = Modifier.weight(1f).height(96.dp),
             )
             TvButton(
-                "搜索",
+                "查找",
                 icon = app.fnstream.mobile.R.drawable.ic_home_search, onClick = onSearch, big = true,
-                modifier = Modifier.weight(1f).height(60.dp),
+                modifier = Modifier.weight(1f).height(96.dp),
             )
             TvButton(
                 "收藏",
                 icon = app.fnstream.mobile.R.drawable.ic_home_star, onClick = onFavorites, big = true,
-                modifier = Modifier.weight(1f).height(60.dp),
+                modifier = Modifier.weight(1f).height(96.dp),
             )
             TvButton(
                 "连接",
                 icon = app.fnstream.mobile.R.drawable.ic_home_link, onClick = onConnect, big = true,
-                modifier = Modifier.weight(1f).height(60.dp),
+                modifier = Modifier.weight(1f).height(96.dp),
             )
             TvButton(
                 "设置",
                 icon = app.fnstream.mobile.R.drawable.ic_home_settings, onClick = onSettings, big = true,
-                modifier = Modifier.weight(1f).height(60.dp),
+                modifier = Modifier.weight(1f).height(96.dp),
             )
         }
         // Hero + 最近观看放进纵向懒列：小屏电视焦点下移自动滚动，
@@ -995,7 +1033,7 @@ private fun HomeScreen(
                         ),
                     ) {
                         items(continueItems, key = { it.guid }) { item ->
-                            Box(Modifier.width(130.dp)) {
+                            Box(Modifier.width(162.dp)) {
                                 MediaCard(
                                     item,
                                     focusRequester = when {
@@ -1018,7 +1056,7 @@ private fun HomeScreen(
                     ) {
                         repeat(5) {
                             Box(
-                                Modifier.width(130.dp)
+                                Modifier.width(162.dp)
                                     .aspectRatio(2f / 3f).glass(16.dp),
                                 contentAlignment = Alignment.Center,
                             ) {
@@ -1171,7 +1209,7 @@ private fun HomeHeroBanner(
             )
             Text(
                 item?.displayTitle ?: "飞流 fnStream TV",
-                color = TextMain,
+                color = Color.White,
                 style = MaterialTheme.typography.headlineLarge,
                 maxLines = 1,
                 overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
@@ -1180,7 +1218,7 @@ private fun HomeHeroBanner(
                 app.fnstream.mobile.core.HomeHero.metaLine(it)
             }.orEmpty()
             if (meta.isNotEmpty()) {
-                Text(meta, color = TextSub, maxLines = 1)
+                Text(meta, color = Color(0xFFD6DEE8), maxLines = 1)
             }
             val overview = item?.overview.orEmpty()
             Text(
@@ -1190,7 +1228,7 @@ private fun HomeHeroBanner(
                     loaded -> "暂无最近观看，去点播挑一部，首页横幅会自动换上。"
                     else -> "正在连接 NAS，马上就好…"
                 },
-                color = TextSub,
+                color = Color(0xFFD6DEE8),
                 style = MaterialTheme.typography.bodyMedium,
                 maxLines = 2,
                 overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
@@ -1301,7 +1339,7 @@ private fun VodScreen(
                     .firstOrNull { it.guid == selectedLibraryGuid }
                 if (lib != null && !libraryLoading && !libraryLoadingMore &&
                     libraryItems.isNotEmpty() &&
-                    last >= libraryItems.size - 6 &&
+                    last >= libraryItems.size - 10 &&
                     (libraryTotal < 0 || libraryItems.size < libraryTotal)
                 ) {
                     libraryLoadingMore = true
@@ -1330,8 +1368,6 @@ private fun VodScreen(
     }
     Column(Modifier.fillMaxSize().padding(horizontal = 28.dp, vertical = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            TvButton("返回", onClick = onBack)
-            Spacer(Modifier.width(14.dp))
             Text(
                 "点播", color = TextMain,
                 style = MaterialTheme.typography.titleLarge,
@@ -1350,8 +1386,8 @@ private fun VodScreen(
             else -> {
                 // 顶部胶囊式分类（各库卡），初始落点选中胶囊
                 LazyRow(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    contentPadding = PaddingValues(horizontal = 6.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(14.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
                 ) {
                     items(libs, key = { it.guid }) { lib ->
                         val selected = lib.guid == selectedLibraryGuid
@@ -1368,6 +1404,7 @@ private fun VodScreen(
                                 }
                             },
                             focusRequester = if (selected) capsuleFocus else null,
+                            big = true,
                         )
                     }
                 }
@@ -1382,14 +1419,14 @@ private fun VodScreen(
                         }
                     libraryItems.isEmpty() -> EmptyBox("这个库暂时没有条目")
                     else -> LazyVerticalGrid(
-                        columns = GridCells.Adaptive(130.dp),
+                        columns = GridCells.Fixed(5),
                         state = gridState,
                         // 内边距+大间距留焦点放大余量
                         contentPadding = PaddingValues(
-                            horizontal = 8.dp, vertical = 4.dp,
+                            horizontal = 10.dp, vertical = 8.dp,
                         ),
-                        horizontalArrangement = Arrangement.spacedBy(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp),
                         modifier = Modifier.fillMaxSize(),
                     ) {
                         items(libraryItems, key = { it.guid }) { item ->
@@ -1434,8 +1471,9 @@ private fun ConnectScreen(
     var servers by remember {
         mutableStateOf(store.loadServers().ifEmpty { listOf(session) })
     }
-    val backFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { runCatching { backFocus.requestFocus() } }
+    // 1.0.4 去返回按钮：遥控返回键回上一页，初始焦点落首个内容控件
+    val firstFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
     Column(
         Modifier.fillMaxSize()
             .verticalScroll(rememberScrollState())
@@ -1443,8 +1481,6 @@ private fun ConnectScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            TvButton("返回", onClick = onBack, focusRequester = backFocus)
-            Spacer(Modifier.width(16.dp))
             Text(
                 "连接", color = TextMain,
                 style = MaterialTheme.typography.headlineMedium,
@@ -1491,6 +1527,14 @@ private fun ConnectScreen(
                     TvButton("切换", onClick = {
                         store.saveSession(srv)
                         onSwitch(srv)
+                    }, focusRequester = if (
+                        srv.base == servers.firstOrNull {
+                            it.base != session.base
+                        }?.base
+                    ) {
+                        firstFocus
+                    } else {
+                        null
                     })
                     Spacer(Modifier.width(10.dp))
                     TvButton("删除", onClick = {
@@ -1504,6 +1548,13 @@ private fun ConnectScreen(
             "添加远端地址 / 配对新服务器（去设置）",
             onClick = onOpenSettings,
             modifier = Modifier.fillMaxWidth(),
+            focusRequester = if (
+                servers.none { it.base != session.base }
+            ) {
+                firstFocus
+            } else {
+                null
+            },
         )
     }
 }
@@ -1581,8 +1632,6 @@ private fun SearchScreen(
     }
     Column(Modifier.fillMaxSize().padding(horizontal = 28.dp, vertical = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            TvButton("返回", onClick = onBack)
-            Spacer(Modifier.width(14.dp))
             Text(
                 "搜索", color = TextMain,
                 style = MaterialTheme.typography.titleLarge,
@@ -1656,11 +1705,11 @@ private fun SearchScreen(
             }
             results!!.isEmpty() -> EmptyBox("没有搜到，换个关键词试试")
             else -> LazyVerticalGrid(
-                columns = GridCells.Adaptive(130.dp),
+                columns = GridCells.Fixed(5),
                 state = searchGridState,
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(18.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
                 items(results!!, key = { it.guid }) { item ->
@@ -1691,7 +1740,7 @@ private fun DetailScreen(
     item: MediaItem,
     onBack: () -> Unit,
     onItem: (MediaItem) -> Unit,
-    onPlay: (String, String, List<MediaItem>, Int) -> Unit,
+    onPlay: (String, String, List<MediaItem>, Int, List<String>) -> Unit,
 ) {
     var detail by remember { mutableStateOf<MediaItem?>(null) }
     var children by remember { mutableStateOf<List<MediaItem>>(emptyList()) }
@@ -1804,6 +1853,11 @@ private fun DetailScreen(
     LaunchedEffect(item.guid) { load() }
 
     val shown = detail ?: item
+    // 短剧判定上下文：只用详情实际字段（库/分类/站源/父级/genres）
+    val playHints = listOf(
+        shown.ancestorName, shown.parentTitle, shown.tvTitle,
+        item.ancestorName, item.parentTitle, item.tvTitle,
+    ) + shown.genres + item.genres
     val playFocus = remember { FocusRequester() }
     val firstLineFocus = remember { FocusRequester() }
     var focusDone by remember { mutableStateOf(false) }
@@ -1845,8 +1899,6 @@ private fun DetailScreen(
     ) {
         item {
             Row(verticalAlignment = Alignment.CenterVertically) {
-                TvButton("返回", onClick = onBack)
-                Spacer(Modifier.width(14.dp))
                 Text(
                     shown.displayTitle, color = TextMain,
                     style = MaterialTheme.typography.titleLarge,
@@ -1877,7 +1929,7 @@ private fun DetailScreen(
                         if (children.isEmpty() && shown.canPlay &&
                             !shown.isDirectory
                         ) {
-                            onPlay(item.guid, shown.displayTitle, episodes, -1)
+                            onPlay(item.guid, shown.displayTitle, episodes, -1, playHints)
                         } else {
                             runCatching { firstLineFocus.requestFocus() }
                         }
@@ -1954,7 +2006,7 @@ private fun DetailScreen(
                                 onClick = {
                                     onPlay(
                                         item.guid, shown.displayTitle,
-                                        episodes, -1,
+                                        episodes, -1, playHints,
                                     )
                                 },
                                 focusRequester = playFocus,
@@ -2027,6 +2079,11 @@ private fun DetailScreen(
                                         onPlay(
                                             child.guid, child.displayTitle,
                                             children, children.indexOf(child),
+                                            playHints + listOf(
+                                                child.ancestorName,
+                                                child.parentTitle,
+                                                child.tvTitle,
+                                            ) + child.genres,
                                         )
                                     } else {
                                         onItem(child)
@@ -2096,6 +2153,7 @@ private fun DetailScreen(
                                         ep.title.ifEmpty { "第${index + 1}集" },
                                         episodes,
                                         index,
+                                        playHints,
                                     )
                                 },
                                 modifier = Modifier.fillMaxWidth().height(40.dp),
@@ -2119,19 +2177,23 @@ private fun SettingsScreen(
     onSwitch: (Session) -> Unit = {},
     onLogout: () -> Unit,
 ) {
-    var diagText by remember { mutableStateOf(app.fnstream.mobile.core.PosterDiag.samplesText() + "\n" + app.fnstream.mobile.core.TmdbFill.diagLine() + "\n" + Diag.dump()) }
+    var diagText by remember { mutableStateOf(app.fnstream.mobile.core.Perf.summaryText() + "\n" + app.fnstream.mobile.core.PosterDiag.samplesText() + "\n" + app.fnstream.mobile.core.TmdbFill.diagLine() + "\n" + Diag.dump()) }
     // 诊断日志自动更新（0.2.1 去掉刷新按钮）
     LaunchedEffect(Unit) {
         while (true) {
             kotlinx.coroutines.delay(3000)
-            diagText = app.fnstream.mobile.core.PosterDiag.samplesText() +
+            diagText = app.fnstream.mobile.core.Perf.summaryText() +
+                "\n" + app.fnstream.mobile.core.PosterDiag.samplesText() +
                 "\n" + app.fnstream.mobile.core.TmdbFill.diagLine() +
                 "\n" + Diag.dump()
         }
     }
     val clipboard = LocalClipboardManager.current
-    val backFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { runCatching { backFocus.requestFocus() } }
+    val context = LocalContext.current
+    // 1.0.8 去服务器信息卡：初始焦点落主题卡当前主题按钮，
+    // 方向键下移进订阅/播放设置
+    val firstFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
     Column(
         Modifier
             .fillMaxSize()
@@ -2140,70 +2202,41 @@ private fun SettingsScreen(
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            TvButton("返回", onClick = onBack, focusRequester = backFocus)
-            Spacer(Modifier.width(16.dp))
             Text(
                 "设置", color = TextMain,
                 style = MaterialTheme.typography.headlineMedium,
             )
         }
-            Card(
-                colors = CardDefaults.cardColors(containerColor = Surface),
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.fillMaxWidth(),
-            ) {
-                Column(Modifier.padding(16.dp)) {
-                    Text("服务器", color = TextSub)
-                    Text(session.base, color = TextMain)
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        if (session.mode == SessionMode.DEVICE) "绑定账号" else "账号",
-                        color = TextSub,
-                    )
-                    Text(
-                        session.username.ifEmpty { "（服务端未返回账号名）" } +
-                            if (session.mode == SessionMode.DEVICE) {
-                                if (session.isAdmin) "（管理员）" else "（普通账号）"
+        // 主题（1.0.9 只留深蓝灰横幅推荐/影院/Liquid Glass）：切换即生效并持久化
+        Card(
+            colors = CardDefaults.cardColors(containerColor = Surface),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier.fillMaxWidth(),
+        ) {
+            Column(Modifier.padding(16.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text("主题", color = TextMain,
+                    style = MaterialTheme.typography.titleMedium)
+                Text("共三套：深蓝灰横幅推荐、影院、Liquid Glass 液态玻璃；切换立即生效，重启保持。",
+                    color = TextSub, style = MaterialTheme.typography.bodySmall)
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    items(app.fnstream.mobile.core.TvTheme.entries) { t ->
+                        TvButton(
+                            (if (ThemeState.theme == t) "☑ " else "☐ ") + t.label,
+                            selected = ThemeState.theme == t,
+                            onClick = { ThemeState.set(context, t) },
+                            focusRequester = if (ThemeState.theme == t) {
+                                firstFocus
                             } else {
-                                ""
+                                null
                             },
-                        color = TextMain,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text("登录方式", color = TextSub)
-                    Text(
-                        if (session.mode == SessionMode.DEVICE) {
-                            "设备配对" +
-                                if (session.deviceName.isNotEmpty()) {
-                                    " · 本机设备名：${session.deviceName}"
-                                } else {
-                                    ""
-                                }
-                        } else {
-                            "飞牛账号直连（原生/网页授权）"
-                        },
-                        color = TextMain,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Spacer(Modifier.height(8.dp))
-                    Text("启动耗时", color = TextSub)
-                    Text(
-                        Startup.summary(store.loadStartupMs()),
-                        color = TextMain,
-                    )
-                    Text(
-                        "进程启动到首屏可交互的毫秒数，冷启动自动记录；" +
-                            "真机耗时以盒子实测为准。",
-                        color = TextSub,
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    Spacer(Modifier.height(8.dp))
-                    Text("版本", color = TextSub)
-                    Text("TV 版 1.0.0", color = TextMain)
+                        )
+                    }
                 }
             }
+        }
         // 直接订阅（池田追加）：直播/点播多条增删启停+测试拉取
-        DirectSubsCard(store)
+        DirectSubsCard(store, session, api)
         PlaybackSettingsCard()
         // 多服务器 / 远端连接（池田追加）：局域网+远端地址列表，
             // 切换保留各自配对令牌，证书 pin 按主机分别保存。
@@ -2560,8 +2593,6 @@ private fun FavoritesScreen(
             },
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            TvButton("返回", onClick = onBack)
-            Spacer(Modifier.width(14.dp))
             Text(
                 "收藏 / 历史", color = TextMain,
                 style = MaterialTheme.typography.titleLarge,
@@ -2583,6 +2614,7 @@ private fun FavoritesScreen(
                     selected = tab == i,
                     onClick = { tab = i; FavoritesCache.tab = i },
                     focusRequester = if (i == 0) favFocus else null,
+                    big = true,
                 )
             }
             if (tab == 1 && !history.isNullOrEmpty()) {
@@ -2603,11 +2635,11 @@ private fun FavoritesScreen(
                 else "暂无观看历史"
             )
             else -> LazyVerticalGrid(
-                columns = GridCells.Adaptive(130.dp),
+                columns = GridCells.Fixed(5),
                 state = favGridState,
-                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
-                horizontalArrangement = Arrangement.spacedBy(14.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(18.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp),
                 modifier = Modifier.fillMaxSize(),
             ) {
                 items(items, key = { it.guid + it.title }) { item ->

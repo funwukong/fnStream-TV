@@ -14,6 +14,7 @@ import androidx.compose.ui.input.key.nativeKeyCode
 import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.draw.scale
+import androidx.compose.ui.draw.shadow
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.getValue
@@ -35,6 +36,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableIntStateOf
+import coil.ImageLoader
 import coil.request.ImageRequest
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.delay
@@ -46,56 +48,207 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
 import coil.compose.rememberAsyncImagePainter
 import androidx.compose.foundation.Image
 import app.fnstream.mobile.core.MediaItem
 
-// 影院深色风（用户选定1号效果图）：深炭黑底+红色强调+白描边焦点，
-// Netflix/Disney+ 式大横幅与海报行。性能降级：不用实时背景模糊
-// （海报墙滚动必卡），以半透明深灰渐变+1dp 高光描边模拟层次。
-val Bg = Color(0xFF0B0B0F) // 深炭黑
-val Surface = Color(0x661C1C22) // 半透明深灰面
-val GlassBorder = Color(0x33FFFFFF) // 高光边缘
-val Accent = Color(0xFFE50914) // 影院红
-val TextMain = Color(0xFFFFFFFF)
-val TextSub = Color(0xFFB3B3B3) // 深炭底上对比度约 9:1
-
-val GlassBrush = androidx.compose.ui.graphics.Brush.linearGradient(
-    listOf(Color(0x33FFFFFF), Color(0x3326262E), Color(0x1A141418), Color(0x26FFFFFF))
-)
-val SpecularBrush = androidx.compose.ui.graphics.Brush.linearGradient(
-    listOf(Color(0xE6FFFFFF), Color(0x33FFFFFF), Color(0x1AE50914), Color(0x99FFFFFF))
+// 主题调色板（1.0.9 只留三套）：深蓝灰横幅推荐/影院/Liquid Glass。
+// 全局 mutableState，设置页切换即全表面重组；播放/直播叠视频层
+// 仍用深色半透明（视频上可读性），不随浅色主题变白。
+data class TvPalette(
+    val bg: Color, val surface: Color, val border: Color,
+    val accent: Color, val textMain: Color, val textSub: Color,
+    val focusBg: Color, val focusFg: Color, val focusBorder: Color,
+    val selectedBg: Color, val selectedFg: Color, val chipBg: Color,
+    val sheetBg: Color, val cardTitleBg: Color, val cardTitleFocused: Color,
+    val glow1: Color, val glow2: Color, val light: Boolean,
+    val glass: Boolean = false,
 )
 
-/** 玻璃卡片修饰：半透明渐变+高光描边+大圆角。 */
-fun Modifier.glass(radius: androidx.compose.ui.unit.Dp = 20.dp): Modifier =
-    this.clip(RoundedCornerShape(radius))
-        .background(GlassBrush)
-        .border(1.2.dp, SpecularBrush, RoundedCornerShape(radius))
+fun paletteOf(theme: app.fnstream.mobile.core.TvTheme): TvPalette =
+    when (theme) {
+        app.fnstream.mobile.core.TvTheme.CINEMA -> TvPalette(
+            bg = Color(0xFF0B0B0F), surface = Color(0x661C1C22),
+            border = Color(0x33FFFFFF), accent = Color(0xFFE50914),
+            textMain = Color.White, textSub = Color(0xFFB3B3B3),
+            focusBg = Color(0xFFE50914), focusFg = Color.White,
+            focusBorder = Color.White,
+            selectedBg = Color(0xE6FFFFFF), selectedFg = Color(0xFF141418),
+            chipBg = Color(0x661C1C22), sheetBg = Color(0xF2141418),
+            cardTitleBg = Color(0xCC0B0B0F),
+            cardTitleFocused = Color(0xE67A0A12),
+            glow1 = Color(0xFFE50914), glow2 = Color(0xFF3A3A46),
+            light = false,
+        )
+        app.fnstream.mobile.core.TvTheme.DEEP_BLUE_GRAY -> TvPalette(
+            bg = Color(0xFF10161F), surface = Color(0x661B2534),
+            border = Color(0x334D6B8A), accent = Color(0xFF4DA3FF),
+            textMain = Color(0xFFF2F6FB), textSub = Color(0xFF9FB3C8),
+            focusBg = Color(0xFF1D6FD1), focusFg = Color.White,
+            focusBorder = Color.White,
+            selectedBg = Color(0xE6DCEEFF), selectedFg = Color(0xFF0E3A66),
+            chipBg = Color(0x661B2534), sheetBg = Color(0xF2141D29),
+            cardTitleBg = Color(0xCC10161F),
+            cardTitleFocused = Color(0xE61D4E89),
+            glow1 = Color(0xFF1D6FD1), glow2 = Color(0xFF24344A),
+            light = false,
+        )
+        app.fnstream.mobile.core.TvTheme.LIQUID_GLASS -> TvPalette(
+            // 真玻璃质感：深色底光晕透出，面/胶囊/卡片半透明毛玻璃
+            // 渐变+高光描边+悬浮阴影（见 GlassBrush/glass/TvButton）
+            bg = Color(0xFF06231A), surface = Color(0x40143D2C),
+            border = Color(0x59FFFFFF), accent = Color(0xFF3EE6A8),
+            textMain = Color(0xFFF2F7FB), textSub = Color(0xFFA9BCCB),
+            focusBg = Color(0xFF0B6B3A), focusFg = Color.White,
+            focusBorder = Color.White,
+            selectedBg = Color(0xE6E8FFF3), selectedFg = Color(0xFF0B3D2A),
+            chipBg = Color(0x40102E22), sheetBg = Color(0xE614202E),
+            cardTitleBg = Color(0xCC0A1F16),
+            cardTitleFocused = Color(0xE60B6B3A),
+            glow1 = Color(0xFF18C97E), glow2 = Color(0xFF12B5D6),
+            light = false, glass = true,
+        )
+    }
+
+/** 主题状态（1.0.7，1.0.8 恢复）：全局 mutableState，设置页切换即
+ *  全表面重组；init 读持久化，set 切换并持久化。 */
+object ThemeState {
+    var theme by mutableStateOf(app.fnstream.mobile.core.TvTheme.CINEMA)
+    val palette: TvPalette get() = paletteOf(theme)
+
+    fun init(context: android.content.Context) {
+        theme = app.fnstream.mobile.core.UiThemePrefs.load(context)
+    }
+
+    fun set(context: android.content.Context, next: app.fnstream.mobile.core.TvTheme) {
+        theme = next
+        app.fnstream.mobile.core.UiThemePrefs.save(context, next)
+    }
+}
+
+// 主题感知颜色：读 ThemeState.palette，组合中读取即随主题重组。
+val Bg: Color get() = ThemeState.palette.bg
+val Surface: Color get() = ThemeState.palette.surface
+val GlassBorder: Color get() = ThemeState.palette.border
+val Accent: Color get() = ThemeState.palette.accent
+val TextMain: Color get() = ThemeState.palette.textMain
+val TextSub: Color get() = ThemeState.palette.textSub
+
+/** 玻璃渐变：浅色主题白玻璃，深色主题半透明深面+高光。 */
+val GlassBrush: androidx.compose.ui.graphics.Brush
+    get() = if (ThemeState.palette.glass) {
+        // 液态玻璃面（1.0.11）：单色半透明平铺，不用多段渐变——
+        // 真机图标下出现三条横向长方形玻璃带即多段渐变色带，
+        // 平铺后只剩均匀毛玻璃面+高光描边，图标下无矩形层。
+        androidx.compose.ui.graphics.Brush.linearGradient(
+            listOf(Color(0x2E1E5C42), Color(0x2E1E5C42))
+        )
+    } else if (ThemeState.palette.light) {
+        androidx.compose.ui.graphics.Brush.linearGradient(
+            listOf(Color(0xE6FFFFFF), Color(0xB3FFFFFF), Color(0x99FFFFFF))
+        )
+    } else {
+        androidx.compose.ui.graphics.Brush.linearGradient(
+            listOf(
+                Color(0x33FFFFFF), ThemeState.palette.surface,
+                Color(0x1A000000), Color(0x26FFFFFF),
+            )
+        )
+    }
+
+val SpecularBrush: androidx.compose.ui.graphics.Brush
+    get() = if (ThemeState.palette.glass) {
+        // 高光描边：顶部强高光、侧边透绿、底部回光
+        androidx.compose.ui.graphics.Brush.linearGradient(
+            listOf(
+                Color(0xE6FFFFFF), Color(0x33FFFFFF),
+                Color(0x1A3EE6A8), Color(0x99FFFFFF),
+            )
+        )
+    } else if (ThemeState.palette.light) {
+        androidx.compose.ui.graphics.Brush.linearGradient(
+            listOf(Color(0xFFFFFFFF), ThemeState.palette.border, Color(0xFFFFFFFF))
+        )
+    } else {
+        androidx.compose.ui.graphics.Brush.linearGradient(
+            listOf(
+                Color(0xE6FFFFFF), Color(0x33FFFFFF),
+                ThemeState.palette.accent.copy(alpha = 0.35f),
+                Color(0x99FFFFFF),
+            )
+        )
+    }
+
+/** 海报 ImageLoader：内存+磁盘缓存，respectCacheHeaders。 */
+fun buildPosterImageLoader(
+    context: android.content.Context,
+    client: okhttp3.OkHttpClient,
+): ImageLoader = ImageLoader.Builder(context)
+    .okHttpClient(client)
+    .memoryCache {
+        coil.memory.MemoryCache.Builder(context)
+            .maxSizePercent(0.25)
+            .build()
+    }
+    .diskCache {
+        coil.disk.DiskCache.Builder()
+            .directory(java.io.File(context.cacheDir, "poster_cache"))
+            .maxSizeBytes(256L * 1024 * 1024)
+            .build()
+    }
+    .respectCacheHeaders(true)
+    .build()
 
 /**
- * TV 遥控焦点强高亮：聚焦放大 1.05 + 4dp 亮白强描边 + 红色高亮底，
- * 大屏远距离一眼可辨，不只细框。所有可聚焦元素统一走它或 TvButton。
+ * 玻璃卡片修饰：半透明渐变+高光描边+大圆角。Liquid Glass 主题下
+ * 另加悬浮阴影与更强高光边，卡片像浮在光晕背景上；不用实时
+ * 背景模糊（海报墙滚动必卡），以渐变+描边+阴影模拟毛玻璃。
+ */
+fun Modifier.glass(radius: androidx.compose.ui.unit.Dp = 20.dp): Modifier {
+    val shape = RoundedCornerShape(
+        if (ThemeState.palette.glass) radius + 6.dp else radius
+    )
+    val base = if (ThemeState.palette.glass) {
+        this.shadow(14.dp, shape, clip = false)
+    } else {
+        this
+    }
+    return base.clip(shape)
+        .background(GlassBrush)
+        .border(
+            if (ThemeState.palette.glass) 1.5.dp else 1.2.dp,
+            SpecularBrush, shape,
+        )
+}
+
+/**
+ * TV 遥控焦点强高亮：聚焦放大 1.05 + 4dp 主题强描边 + 高亮底色，
+ * 大屏远距离一眼可辨。所有可聚焦元素统一走它或 TvButton。
  */
 @Composable
 fun Modifier.tvFocus(radius: androidx.compose.ui.unit.Dp = 16.dp): Modifier {
     var focused by remember { mutableStateOf(false) }
+    val p = ThemeState.palette
     return this.onFocusChanged { focused = it.isFocused }
         .scale(if (focused) 1.05f else 1f)
         .background(
-            if (focused) Color(0x33E50914) else Color.Transparent,
+            if (focused) p.accent.copy(alpha = 0.35f) else Color.Transparent,
             RoundedCornerShape(radius),
         )
-        .border(if (focused) 4.dp else 0.dp,
-            if (focused) Color.White else Color.Transparent,
-            RoundedCornerShape(radius))
+        .border(
+            if (focused) 4.dp else 0.dp,
+            if (focused) p.focusBorder else Color.Transparent,
+            RoundedCornerShape(radius),
+        )
 }
 
 /**
- * TV 大按钮：聚焦时整块影院红高亮底 + 白字 + 4dp 白描边 + 放大，
- * 未聚焦玻璃底。selected 为当前选中态（胶囊/线路/倍速等）。
+ * TV 大按钮：聚焦整块主题高亮底 + 对比字 + 4dp 描边 + 放大，
+ * 未聚焦玻璃底。selected 为当前选中态，big 为首页导航大按钮，
+ * icon 为 drawable 资源（首页六按钮中文标识）。
  */
 @Composable
 fun TvButton(
@@ -109,28 +262,45 @@ fun TvButton(
     icon: Int? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
-    val shape = RoundedCornerShape(if (big) 20.dp else 14.dp)
-    // 焦点影院红底+白字+白描边强高亮（1号效果图形态）
+    val p = ThemeState.palette
+    val shape = RoundedCornerShape(
+        when {
+            p.glass -> if (big) 28.dp else 50.dp
+            big -> 20.dp
+            else -> 14.dp
+        }
+    )
     val bg = when {
-        !enabled -> Color(0x33445555)
-        focused -> Accent
-        selected -> Color(0xE6FFFFFF)
-        else -> Color(0x661C1C22)
+        !enabled -> p.chipBg.copy(alpha = 0.4f)
+        focused -> p.focusBg
+        selected -> p.selectedBg
+        else -> p.chipBg
     }
     val fg = when {
-        !enabled -> TextSub
-        focused -> Color.White
-        selected -> Color(0xFF141418)
-        else -> TextMain
+        !enabled -> p.textSub
+        focused -> p.focusFg
+        selected -> p.selectedFg
+        else -> p.textMain
     }
     Box(
         modifier = modifier
             .scale(if (focused) 1.05f else 1f)
+            .then(
+                if (p.glass) Modifier.shadow(10.dp, shape, clip = false)
+                else Modifier
+            )
             .clip(shape)
-            .background(bg)
+            .then(
+                if (p.glass && !focused && !selected && enabled) {
+                    Modifier.background(GlassBrush)
+                } else {
+                    Modifier.background(bg)
+                }
+            )
             .border(
-                if (focused) 4.dp else 1.dp,
-                if (focused) Color.White else GlassBorder,
+                if (focused) 4.dp else if (p.glass) 1.5.dp else 1.dp,
+                if (focused) p.focusBorder
+                else if (p.glass) Color(0x99FFFFFF) else p.border,
                 shape,
             )
             .onFocusChanged { focused = it.isFocused }
@@ -144,25 +314,28 @@ fun TvButton(
             .clickable(enabled = enabled) { onClick() }
             .padding(
                 horizontal = if (big) 18.dp else 14.dp,
-                vertical = if (big) 12.dp else 7.dp,
+                vertical = if (big) 8.dp else 7.dp,
             ),
         contentAlignment = Alignment.Center,
     ) {
         Column(horizontalAlignment = Alignment.CenterHorizontally) {
             if (icon != null) {
-                androidx.compose.material3.Icon(
-                    androidx.compose.ui.res.painterResource(icon),
+                Image(
+                    painter = androidx.compose.ui.res.painterResource(icon),
                     contentDescription = text,
-                    tint = fg,
-                    modifier = Modifier.height(if (big) 36.dp else 22.dp),
+                    modifier = Modifier
+                        .height(if (big) 30.dp else 22.dp)
+                        .aspectRatio(1f),
                 )
-                Spacer(Modifier.height(8.dp))
+                Spacer(Modifier.height(4.dp))
             }
             Text(
                 text,
                 color = fg,
                 style = if (big) {
-                    MaterialTheme.typography.titleMedium
+                    MaterialTheme.typography.titleMedium.copy(
+                        lineHeight = 22.sp,
+                    )
                 } else {
                     MaterialTheme.typography.bodyLarge
                 },
@@ -173,7 +346,7 @@ fun TvButton(
     }
 }
 
-/** TV 胶囊（分类/分组/季/收藏历史切换）：同 TvButton 的强焦点，圆角全圆。 */
+/** TV 胶囊（分类/分组/季/收藏历史切换）：同 TvButton 强焦点，全圆角。 */
 @Composable
 fun TvChip(
     text: String,
@@ -181,23 +354,36 @@ fun TvChip(
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
     focusRequester: androidx.compose.ui.focus.FocusRequester? = null,
+    big: Boolean = false,
 ) {
     var focused by remember { mutableStateOf(false) }
+    val p = ThemeState.palette
     val shape = RoundedCornerShape(50)
     Box(
         modifier = modifier
             .scale(if (focused) 1.06f else 1f)
+            .then(
+                if (p.glass) Modifier.shadow(8.dp, shape, clip = false)
+                else Modifier
+            )
             .clip(shape)
-            .background(
-                when {
-                    focused -> Accent
-                    selected -> Color(0xE6FFFFFF)
-                    else -> Color(0x661C1C22)
+            .then(
+                if (p.glass && !focused && !selected) {
+                    Modifier.background(GlassBrush)
+                } else {
+                    Modifier.background(
+                        when {
+                            focused -> p.focusBg
+                            selected -> p.selectedBg
+                            else -> p.chipBg
+                        }
+                    )
                 }
             )
             .border(
-                if (focused) 4.dp else 1.dp,
-                if (focused) Color.White else GlassBorder,
+                if (focused) 4.dp else if (p.glass) 1.5.dp else 1.dp,
+                if (focused) p.focusBorder
+                else if (p.glass) Color(0x99FFFFFF) else p.border,
                 shape,
             )
             .onFocusChanged { focused = it.isFocused }
@@ -209,13 +395,24 @@ fun TvChip(
                 }
             )
             .clickable { onClick() }
-            .padding(horizontal = 16.dp, vertical = 6.dp),
+            .padding(
+                horizontal = if (big) 22.dp else 16.dp,
+                vertical = if (big) 10.dp else 6.dp,
+            ),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text,
-            color = if (focused) Color.White else if (selected) Color(0xFF141418) else TextMain,
-            style = MaterialTheme.typography.bodyLarge,
+            color = when {
+                focused -> p.focusFg
+                selected -> p.selectedFg
+                else -> p.textMain
+            },
+            style = if (big) {
+                MaterialTheme.typography.titleMedium
+            } else {
+                MaterialTheme.typography.bodyLarge
+            },
             maxLines = 1,
         )
     }
@@ -232,16 +429,17 @@ fun TvRow(
     focusRequester: androidx.compose.ui.focus.FocusRequester? = null,
 ) {
     var focused by remember { mutableStateOf(false) }
+    val p = ThemeState.palette
     val shape = RoundedCornerShape(12.dp)
     Column(
         modifier = modifier
             .fillMaxWidth()
             .scale(if (focused) 1.03f else 1f)
             .clip(shape)
-            .background(if (focused) Accent else Color.Transparent)
+            .background(if (focused) p.focusBg else Color.Transparent)
             .border(
                 if (focused) 4.dp else 0.dp,
-                if (focused) Color.White else Color.Transparent,
+                if (focused) p.focusBorder else Color.Transparent,
                 shape,
             )
             .onFocusChanged { focused = it.isFocused }
@@ -258,9 +456,9 @@ fun TvRow(
         Text(
             text,
             color = when {
-                focused -> Color.White
-                selected -> Accent
-                else -> TextMain
+                focused -> p.focusFg
+                selected -> p.accent
+                else -> p.textMain
             },
             style = MaterialTheme.typography.bodyLarge,
             maxLines = 1,
@@ -269,7 +467,7 @@ fun TvRow(
         if (sub.isNotEmpty()) {
             Text(
                 sub,
-                color = if (focused) Color(0xFFFFD7D9) else TextSub,
+                color = if (focused) p.focusFg.copy(alpha = 0.85f) else p.textSub,
                 style = MaterialTheme.typography.bodySmall,
                 maxLines = 2,
                 overflow = TextOverflow.Ellipsis,
@@ -279,8 +477,8 @@ fun TvRow(
 }
 
 /**
- * TV 弹层（替代手机底部抽屉）：居中对话框，遥控方向键逐行，
- * 返回键关闭；关闭后由调用方把焦点恢复到触发按钮。
+ * TV 弹层：居中对话框，遥控方向键逐行，返回键关闭；
+ * 关闭后由调用方把焦点恢复到触发按钮。
  */
 @Composable
 fun TvSheet(
@@ -288,18 +486,19 @@ fun TvSheet(
     onDismiss: () -> Unit,
     content: @Composable () -> Unit,
 ) {
+    val p = ThemeState.palette
     androidx.compose.ui.window.Dialog(onDismissRequest = onDismiss) {
         Column(
             Modifier
                 .fillMaxWidth()
                 .clip(RoundedCornerShape(20.dp))
-                .background(Color(0xF2141418))
-                .border(1.dp, GlassBorder, RoundedCornerShape(20.dp))
+                .background(p.sheetBg)
+                .border(1.dp, p.border, RoundedCornerShape(20.dp))
                 .padding(20.dp),
         ) {
             Text(
                 title,
-                color = TextMain,
+                color = p.textMain,
                 style = MaterialTheme.typography.titleLarge,
             )
             Spacer(Modifier.height(12.dp))
@@ -309,7 +508,7 @@ fun TvSheet(
 }
 
 /**
- * 焦点记忆（优化1）：从详情返回时焦点回到原海报。
+ * 焦点记忆：从详情返回时焦点回到原海报。
  * 各列表页点海报前记录 guid，返回重组后滚动并聚焦该卡。
  */
 object FocusMemory {
@@ -319,64 +518,91 @@ object FocusMemory {
     var favoritesGuid: String = ""
 }
 
+/** 海报请求：按卡宽解码（宽*2 高*3），round 区分重试轮次缓存键。 */
+fun posterRequest(
+    context: android.content.Context,
+    url: String,
+    widthDp: Int = 162,
+    round: Int = 0,
+): ImageRequest = ImageRequest.Builder(context)
+    .data(url)
+    .size(widthDp * 2, widthDp * 3)
+    .memoryCacheKey(url + "#r" + round)
+    .diskCacheKey(url)
+    .build()
+
 /**
- * 海报预加载下一屏（批次A第2项）：从当前可见末尾之后预加载 count 张，
- * 而非永远前 24 张；解码尺寸与 Poster 同档，缓存键带尺寸档位互不覆盖。
- * startIndex 由调用方按列表 layoutInfo 给出（可见末尾+1）。
+ * 海报预加载下一屏：跟随可见末尾下标，提前 enqueue 后续海报进
+ * Coil 缓存；distinctUntilChanged 防滚动逐帧重复入队。
  */
 @Composable
 fun PreloadPosters(
     items: List<MediaItem>,
     count: Int = 24,
-    startIndex: () -> Int = { 0 },
+    visibleEnd: () -> Int = { 0 },
 ) {
     val context = LocalContext.current
     val loader = coil.compose.LocalImageLoader.current
-    val density = androidx.compose.ui.platform.LocalDensity.current.density
-    val w = app.fnstream.mobile.core.PosterSize.widthPx(130, density)
-    val h = app.fnstream.mobile.core.PosterSize.heightPx(w)
-    LaunchedEffect(items, w) {
-        androidx.compose.runtime.snapshotFlow { startIndex() }
+    LaunchedEffect(items) {
+        androidx.compose.runtime.snapshotFlow { visibleEnd() }
             .distinctUntilChanged()
-            .collect { start ->
-                items.drop(start.coerceAtLeast(0)).take(count)
-                    .map { it.poster }.filter { it.isNotEmpty() }
+            .collect { end ->
+                val from = end.coerceAtLeast(0)
+                items.drop(from).take(count)
+                    .map { it.poster }
+                    .filter { it.isNotEmpty() }
+                    .distinct()
                     .forEach { url ->
-                        loader.enqueue(
-                            ImageRequest.Builder(context)
-                                .data(url)
-                                .size(w, h)
-                                .memoryCacheKey(url + "#r0#" + w)
-                                .diskCacheKey(url + "#" + w + "x" + h)
-                                .build()
-                        )
+                        loader.enqueue(posterRequest(context, url))
                     }
             }
     }
 }
 
-/** 全屏背景：深炭黑底+低饱和红/灰光晕，影院暗场层次。 */
+/** 全屏背景：主题底色+双色光晕渐变，玻璃面在其上透出层次。 */
 @Composable
 fun GlassBackground(content: @Composable () -> Unit) {
-    Box(Modifier.fillMaxSize().background(Bg)) {
-        // 只留两层光晕（原四层全屏 overdraw，批次A后顺带减负）：
-        // 左上影院红微光+右下冷灰，alpha 低不抢海报。
+    val p = ThemeState.palette
+    Box(Modifier.fillMaxSize().background(p.bg)) {
         listOf(
-            Triple(Color(0xFFE50914), 0f, 0f),
-            Triple(Color(0xFF3A3A46), 1100f, 900f),
+            Triple(p.glow1, 0f, 0f),
+            Triple(p.glow2, 900f, 500f),
+            Triple(
+                if (p.glass) Color(0xFF7C4DFF) else p.glow1, 200f, 1500f,
+            ),
+            Triple(
+                if (p.glass) Color(0xFFFFC24D) else p.glow2, 1000f, 1900f,
+            ),
         ).forEach { (c, x, y) ->
-            Box(Modifier.fillMaxSize().background(
-                androidx.compose.ui.graphics.Brush.radialGradient(
-                    colors = listOf(c.copy(alpha = 0.22f), Color.Transparent),
-                    center = androidx.compose.ui.geometry.Offset(x, y), radius = 900f,
-                )))
+            Box(
+                Modifier.fillMaxSize().background(
+                    androidx.compose.ui.graphics.Brush.radialGradient(
+                        colors = listOf(
+                            c.copy(
+                                alpha = when {
+                                    p.glass -> 0.55f
+                                    p.light -> 0.35f
+                                    else -> 0.30f
+                                }
+                            ),
+                            Color.Transparent,
+                        ),
+                        center = androidx.compose.ui.geometry.Offset(x, y),
+                        radius = 900f,
+                    )
+                )
+            )
         }
         content()
     }
 }
 
 @Composable
-fun Poster(item: MediaItem, modifier: Modifier = Modifier, widthDp: Int = 130) {
+fun Poster(
+    item: MediaItem,
+    modifier: Modifier = Modifier,
+    widthDp: Int = 162,
+) {
     Box(
         modifier = modifier
             .aspectRatio(2f / 3f)
@@ -389,15 +615,19 @@ fun Poster(item: MediaItem, modifier: Modifier = Modifier, widthDp: Int = 130) {
                 listOf(item.poster).filter { it.isNotEmpty() }
             }
             val hit = app.fnstream.mobile.core.PosterMatch.matchedFor(item.guid)
-            if (hit != null && hit in base) listOf(hit) + base.filter { it != hit }
-            else base
+            if (hit != null && hit in base) {
+                listOf(hit) + base.filter { it != hit }
+            } else {
+                base
+            }
         }
         var index by remember(item.guid, item.poster) { mutableIntStateOf(0) }
         var round by remember(item.guid, item.poster) { mutableIntStateOf(0) }
         // TMDB 补全海报：候选全失败/无候选时匹配，本地缓存命中直接用
         var tmdbPoster by remember(item.guid) {
             mutableStateOf(
-                app.fnstream.mobile.core.TmdbFill.cached(item)?.poster.orEmpty())
+                app.fnstream.mobile.core.TmdbFill.cached(item)?.poster.orEmpty()
+            )
         }
         var tmdbTried by remember(item.guid, round) { mutableStateOf(false) }
         val exhausted = index >= candidates.size
@@ -419,7 +649,9 @@ fun Poster(item: MediaItem, modifier: Modifier = Modifier, widthDp: Int = 130) {
         }
         if (current == null) {
             if (exhausted && !tmdbTried) {
-                CircularProgressIndicator(color = Accent, modifier = Modifier.padding(16.dp))
+                CircularProgressIndicator(
+                    color = Accent, modifier = Modifier.padding(16.dp),
+                )
             } else {
                 Text(
                     if (candidates.isEmpty()) "无海报，点此重试"
@@ -428,30 +660,32 @@ fun Poster(item: MediaItem, modifier: Modifier = Modifier, widthDp: Int = 130) {
                     style = MaterialTheme.typography.bodySmall,
                     modifier = Modifier.padding(8.dp).clickable {
                         app.fnstream.mobile.core.TmdbFill.forget(item)
-                        index = 0; round++
+                        index = 0
+                        round++
                     },
                 )
             }
         } else {
-            // 根因修复：此前 rememberAsyncImagePainter 只在 Success 时才挂到
-            // Image 上，painter 无尺寸约束永不发请求、恒 Loading（全路线海报
-            // 全无、TMDB 图也一样）。AsyncImage 始终挂载并给显式尺寸。
+            // AsyncImage 始终挂载并给显式尺寸，请求必发出（旧根因修复）
             var state by remember(current, round) {
-                mutableStateOf<AsyncImagePainter.State>(AsyncImagePainter.State.Empty)
+                mutableStateOf<AsyncImagePainter.State>(
+                    AsyncImagePainter.State.Empty
+                )
             }
-            val density =
-                androidx.compose.ui.platform.LocalDensity.current.density
-            val posterW =
-                app.fnstream.mobile.core.PosterSize.widthPx(widthDp, density)
-            val posterH =
-                app.fnstream.mobile.core.PosterSize.heightPx(posterW)
+            var recorded by remember(current, round) { mutableStateOf(false) }
+            val startedAt = remember(current, round) {
+                System.currentTimeMillis()
+            }
+            fun recordPosterOnce(ok: Boolean, source: String) {
+                if (!recorded) {
+                    recorded = true
+                    app.fnstream.mobile.core.Perf.recordPoster(
+                        System.currentTimeMillis() - startedAt, ok, source,
+                    )
+                }
+            }
             AsyncImage(
-                model = ImageRequest.Builder(context)
-                    .data(current)
-                    .size(posterW, posterH)
-                    .memoryCacheKey(current + "#r" + round + "#" + posterW)
-                    .diskCacheKey(current + "#" + posterW + "x" + posterH)
-                    .build(),
+                model = posterRequest(context, current, widthDp, round),
                 contentDescription = item.displayTitle,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize(),
@@ -460,19 +694,30 @@ fun Poster(item: MediaItem, modifier: Modifier = Modifier, widthDp: Int = 130) {
             LaunchedEffect(state, index, round, current) {
                 when (val st = state) {
                     is AsyncImagePainter.State.Success -> {
-                        app.fnstream.mobile.core.PosterDiag.result(current, "成功")
+                        app.fnstream.mobile.core.PosterDiag
+                            .result(current, "成功")
                         app.fnstream.mobile.core.PosterMatch
                             .rememberMatched(item.guid, current)
+                        recordPosterOnce(
+                            true,
+                            if (exhausted) "tmdb" else "poster",
+                        )
                     }
                     is AsyncImagePainter.State.Error -> {
                         app.fnstream.mobile.core.PosterDiag.result(
-                            current, "失败 ${st.result.throwable.javaClass.simpleName}")
+                            current,
+                            "失败 ${st.result.throwable.javaClass.simpleName}",
+                        )
+                        recordPosterOnce(false, "error")
                         if (!exhausted) index++ else tmdbPoster = ""
                     }
                     is AsyncImagePainter.State.Loading -> {
-                        delay(8_000)
+                        // 1.0.5 海报超时 3s 切下一候选，不无限转圈
+                        delay(3_000)
                         if (state is AsyncImagePainter.State.Loading) {
-                            app.fnstream.mobile.core.PosterDiag.result(current, "8秒仍加载")
+                            app.fnstream.mobile.core.PosterDiag
+                                .result(current, "3秒仍加载")
+                            recordPosterOnce(false, "timeout")
                             if (!exhausted) index++ else tmdbPoster = ""
                         }
                     }
@@ -480,7 +725,9 @@ fun Poster(item: MediaItem, modifier: Modifier = Modifier, widthDp: Int = 130) {
                 }
             }
             if (state !is AsyncImagePainter.State.Success) {
-                CircularProgressIndicator(color = Accent, modifier = Modifier.padding(16.dp))
+                CircularProgressIndicator(
+                    color = Accent, modifier = Modifier.padding(16.dp),
+                )
             }
         }
     }
@@ -495,9 +742,9 @@ fun MediaCard(
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
-    // 遥控长按 OK：combinedClickable 的 onLongClick 只响应触摸长按，
-    // 电视遥控长按中心键不会触发（真机反馈历史长按删不掉的根因）。
-    // 这里在预览键事件里按 repeat/时长判定长按并吞掉松开，避免误触点击。
+    val p = ThemeState.palette
+    // 遥控长按 OK：combinedClickable 只响应触摸长按，预览键事件里
+    // 按 repeat/时长判定长按并吞掉松开，避免误触点击。
     var longFired by remember { mutableStateOf(false) }
     Column(
         modifier = Modifier
@@ -538,7 +785,7 @@ fun MediaCard(
             .glass(16.dp)
             .border(
                 if (focused) 4.dp else 0.dp,
-                if (focused) Color.White else Color.Transparent,
+                if (focused) p.focusBorder else Color.Transparent,
                 RoundedCornerShape(16.dp),
             )
             .onFocusChanged { focused = it.isFocused }
@@ -568,7 +815,7 @@ fun MediaCard(
                         .align(Alignment.TopStart)
                         .padding(6.dp)
                         .clip(RoundedCornerShape(6.dp))
-                        .background(Color(0xE633333D))
+                        .background(Color(0xE6D81B60))
                         .padding(horizontal = 6.dp, vertical = 2.dp),
                 )
             }
@@ -587,23 +834,26 @@ fun MediaCard(
                     .align(Alignment.BottomStart)
                     .padding(start = 6.dp, bottom = 52.dp)
                     .clip(RoundedCornerShape(6.dp))
-                    .background(Color(0xE6E50914))
+                    .background(p.accent.copy(alpha = 0.9f))
                     .padding(horizontal = 6.dp, vertical = 2.dp),
             )
-            // 标题条叠在海报底部（0.2.1 缩放：一屏两行，标题不另占高）：
-            // 标题单行省略 + 年份评分同行小字，进度条贴底边。
+            // 标题条叠海报底部：单行省略+年份评分，进度条贴底边
             Column(
                 Modifier
                     .align(Alignment.BottomCenter)
                     .fillMaxWidth()
                     .background(
-                        if (focused) Color(0xE67A0A12) else Color(0xCC0B0B0F)
+                        if (focused) p.cardTitleFocused else p.cardTitleBg
                     )
                     .padding(horizontal = 8.dp, vertical = 5.dp),
             ) {
                 Text(
                     item.displayTitle.ifEmpty { "未命名" },
-                    color = Color.White,
+                    color = if (focused || !p.light) {
+                        Color.White
+                    } else {
+                        p.textMain
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
@@ -615,7 +865,11 @@ fun MediaCard(
                 if (sub.isNotEmpty()) {
                     Text(
                         sub,
-                        color = if (focused) Color(0xFFFFD7D9) else TextSub,
+                        color = if (focused || !p.light) {
+                            Color(0xFFD8DEE8)
+                        } else {
+                            p.textSub
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
@@ -626,11 +880,13 @@ fun MediaCard(
                     Spacer(Modifier.height(3.dp))
                     Box(
                         Modifier.fillMaxWidth().height(3.dp)
-                            .background(Color(0xFF3A3A42), RoundedCornerShape(2.dp))
+                            .background(
+                                p.border, RoundedCornerShape(2.dp),
+                            )
                     ) {
                         Box(
                             Modifier.fillMaxWidth(pct.toFloat()).height(3.dp)
-                                .background(Accent, RoundedCornerShape(2.dp))
+                                .background(p.accent, RoundedCornerShape(2.dp))
                         )
                     }
                 }
@@ -662,8 +918,11 @@ fun ErrorBox(message: String, onRetry: (() -> Unit)? = null) {
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
-            Text("出错了", color = TextMain, style = MaterialTheme.typography.titleMedium)
-            Spacer(Modifier.height(8.dp))
+            Text(
+                "出错了", color = TextMain,
+                style = MaterialTheme.typography.titleMedium,
+            )
+            Spacer(Modifier.height(4.dp))
             Text(message, color = TextSub)
             if (onRetry != null) {
                 Spacer(Modifier.height(16.dp))

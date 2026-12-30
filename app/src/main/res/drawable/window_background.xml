@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 启动窗口背景（1.0.1）：品牌深色+居中图标作身份标识；
+     真优化是首帧壳+同步IO移后台+R8，不是靠启动图遮黑屏。 -->
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@color/window_bg" />
+    <item
+        android:width="96dp"
+        android:height="96dp"
+        android:gravity="center"
+        android:drawable="@drawable/icon_64" />
+</layer-list>

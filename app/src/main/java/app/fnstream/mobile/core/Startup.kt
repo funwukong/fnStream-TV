@@ -30,6 +30,37 @@ object Startup {
         return coldStartMs
     }
 
+    // ---- 启动分段打点（1.0.1 黑屏定责）：每段记绝对时刻，
+    // 设置页显示距进程启动偏移与本段耗时，截图即可定位卡在哪段。
+    data class Stage(val name: String, val atMs: Long)
+
+    private val stageList = mutableListOf<Stage>()
+
+    @Synchronized
+    fun markStage(name: String, nowElapsedMs: Long) {
+        if (stageList.any { it.name == name }) return
+        stageList += Stage(name, nowElapsedMs)
+        Diag.log("startup", "阶段 $name @${nowElapsedMs - processStartElapsedMs}ms")
+    }
+
+    @Synchronized
+    fun stages(): List<Stage> = stageList.toList()
+
+    /** 纯计算（可单测）：阶段行「名称 距启动Xms（本段Yms）」。 */
+    fun stageLines(
+        processStartMs: Long,
+        stages: List<Stage>,
+    ): List<String> {
+        if (processStartMs < 0) return emptyList()
+        var prev = processStartMs
+        return stages.filter { it.atMs >= processStartMs }.map { s ->
+            val line = "${s.name} 距启动 ${s.atMs - processStartMs}ms" +
+                "（本段 ${s.atMs - prev}ms）"
+            prev = s.atMs
+            line
+        }
+    }
+
     fun summary(lastSavedMs: Long): String = when {
         coldStartMs >= 0 -> "本次冷启动首屏可交互 ${coldStartMs}ms" +
             if (lastSavedMs >= 0 && lastSavedMs != coldStartMs) {

@@ -25,7 +25,6 @@ import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.Slider
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -41,6 +40,10 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.nativeKeyCode
@@ -59,6 +62,7 @@ import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.C
 import androidx.media3.common.TrackSelectionOverride
+import androidx.media3.common.VideoSize
 import androidx.media3.datasource.okhttp.OkHttpDataSource
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.analytics.AnalyticsListener
@@ -73,6 +77,8 @@ import app.fnstream.mobile.core.LineChoice
 import app.fnstream.mobile.core.MediaItem
 import app.fnstream.mobile.core.PlaySession
 import app.fnstream.mobile.core.Session
+import app.fnstream.mobile.core.SeekScrub
+import app.fnstream.mobile.core.ShortDrama
 import app.fnstream.mobile.core.TimedCache
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -86,6 +92,13 @@ fun PlayerScreen(
     title: String,
     episodes: List<MediaItem>,
     episodeIndex: Int,
+    // 短剧判定上下文：库/分类/站源/genres 等实际字段（详情页传入）
+    contextHints: List<String> = emptyList(),
+    // 1.0.6 预览无缝转全屏：复用预览播放器+同一取流+当前进度，
+    // 不重新取流不重新缓冲；此入口引擎为 EXO（预览本就是 EXO）
+    initialSession: PlaySession? = null,
+    initialPositionSec: Double = -1.0,
+    reusePlayer: ExoPlayer? = null,
     onBack: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -93,12 +106,12 @@ fun PlayerScreen(
     var currentGuid by remember { mutableStateOf(itemGuid) }
     var currentTitle by remember { mutableStateOf(title) }
     var currentEpisode by remember { mutableIntStateOf(episodeIndex) }
-    var playSession by remember { mutableStateOf<PlaySession?>(null) }
-    var loading by remember { mutableStateOf(true) }
+    var playSession by remember { mutableStateOf(initialSession) }
+    var loading by remember { mutableStateOf(initialSession == null) }
     var error by remember { mutableStateOf("") }
     var isPlaying by remember { mutableStateOf(false) }
-    var buffering by remember { mutableStateOf(true) }
-    var positionSec by remember { mutableDoubleStateOf(0.0) }
+    var buffering by remember { mutableStateOf(initialSession == null) }
+    var positionSec by remember { mutableDoubleStateOf(if (initialPositionSec > 0) initialPositionSec else 0.0) }
     var durationSec by remember { mutableDoubleStateOf(0.0) }
     var speed by remember { mutableStateOf(1.0f) }
     var showEpisodes by remember { mutableStateOf(false) }
@@ -128,7 +141,17 @@ fun PlayerScreen(
         mutableStateOf(playerPrefs.getBoolean("safe_mode", false))
     }
     var decodeMode by remember { mutableStateOf(DecodePrefs.load(context)) }
-    var playEngine by remember { mutableStateOf(EnginePrefs.load(context)) }
+    var playEngine by remember { mutableStateOf(if (reusePlayer != null) PlayEngine.EXO else EnginePrefs.load(context)) }
+    // 1.0.2 引擎回退：记住已证明可播引擎与本集已失败引擎；
+    // 手动切换先不保存偏好，出画面才保存，失败自动切回可播引擎。
+    var lastPlayableEngine by remember { mutableStateOf<PlayEngine?>(null) }
+    var triedEngines by remember { mutableStateOf<Set<PlayEngine>>(emptySet()) }
+    var manualEngineSwitch by remember { mutableStateOf(false) }
+    fun markEnginePlayable() {
+        lastPlayableEngine = playEngine
+        manualEngineSwitch = false
+        EnginePrefs.save(context, playEngine)
+    }
     val nativeController = remember { NativeController() }
     var nativeNonce by remember { mutableIntStateOf(0) }
     var nativeStartSec by remember { mutableStateOf(0.0) }
@@ -137,12 +160,42 @@ fun PlayerScreen(
     var audioDecoderName by remember { mutableStateOf("") }
     var engineReloadPending by remember { mutableStateOf(false) }
     var loadStartedAt by remember { mutableStateOf(0L) }
-    var hasFirstFrame by remember { mutableStateOf(false) }
+    var ttffStartedAt by remember { mutableStateOf(0L) }
+    var hasFirstFrame by remember { mutableStateOf(initialSession != null) }
+    // 测量基线：首帧只记一次 TTFF（点播×引擎），不改播放行为
+    fun recordTtffOnce() {
+        if (!hasFirstFrame && ttffStartedAt > 0) {
+            app.fnstream.mobile.core.Perf.recordTtff(
+                "点播", playEngine.label,
+                System.currentTimeMillis() - ttffStartedAt,
+            )
+        }
+    }
     var showInfo by remember { mutableStateOf(false) }
+    var videoWidth by remember { mutableIntStateOf(0) }
+    var videoHeight by remember { mutableIntStateOf(0) }
+    var episodeBanner by remember { mutableStateOf("") }
+    // 短剧判定：库/分类/站源/genres 文本、集数与每集时长、实测宽高
+    fun computeShortDrama(currentDurationSec: Double): Boolean =
+        ShortDrama.isShortDrama(
+            contextTexts = contextHints + title +
+                episodes.flatMap {
+                    listOf(it.ancestorName, it.parentTitle, it.tvTitle) +
+                        it.genres
+                },
+            episodeCount = episodes.size,
+            episodeDurationsSec = episodes.map { it.duration },
+            videoWidth = videoWidth,
+            videoHeight = videoHeight,
+            currentDurationSec = currentDurationSec,
+        )
+    val shortDrama = computeShortDrama(durationSec)
     var aspectMode by remember {
         mutableIntStateOf(PlaybackPrefs.scaleMode(context))
     }
     var boostSpeed by remember { mutableStateOf(false) }
+    // 1.0.7 进度拉动预览：左右/拖动只累积目标、显示时间，停手/OK/松手才 seek
+    var scrubTargetSec by remember { mutableStateOf<Double?>(null) }
     var preloadedGuid by remember { mutableStateOf("") }
     // 批次A第4项：下一集预载结果缓存复用（8 分钟过期，播放地址可能带签名时效）
     val preloadCache = remember {
@@ -169,17 +222,19 @@ fun PlayerScreen(
         else controller.show(WindowInsetsCompat.Type.systemBars())
     }
 
-    val player = remember(decodeMode, safeMode) {
+    val createdPlayer = remember(decodeMode, safeMode) {
         val dataSourceFactory = OkHttpDataSource.Factory(
             api.playerClient(session)
         ).setUserAgent(PlaybackPrefs.userAgent(context))
         ExoPlayer.Builder(
             context,
             decodeRenderersFactory(context, decodeMode),
-        )
+        ).applyTv4kDefaults()
+            .setTrackSelector(tunnelingTrackSelector(context))
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .build()
             .apply {
+                applyDecodeCap(context, decodeMode)
                 if (safeMode) {
                     trackSelectionParameters =
                         trackSelectionParameters.buildUpon()
@@ -188,6 +243,62 @@ fun PlayerScreen(
                 }
             }
     }
+
+    // 预览复用播放器优先；解码/安全模式变化时切到新建播放器并重绑画面
+    val player = if (reusePlayer != null && !engineReloadPending &&
+        decodeMode == DecodePrefs.load(context) && !safeMode
+    ) reusePlayer else createdPlayer
+
+    fun seekToSec(target: Double) {
+        val t = SeekScrub.clampTarget(target, durationSec)
+        positionSec = t
+        if (playEngine == PlayEngine.EXO) {
+            player.seekTo((t * 1000).toLong())
+        } else {
+            nativeController.seekToSec(t)
+        }
+    }
+    fun commitScrub(target: Double? = null) {
+        val t = target ?: scrubTargetSec ?: return
+        scrubTargetSec = null
+        seekToSec(t)
+    }
+    fun scrubStep(direction: Int, repeatCount: Int) {
+        if (durationSec <= 0) {
+            stallHint = "时长未知，暂不能拉动进度"
+            return
+        }
+        scrubTargetSec = SeekScrub.step(
+            scrubTargetSec ?: positionSec, direction, repeatCount, durationSec,
+        )
+        controlsVisible = true
+    }
+    LaunchedEffect(scrubTargetSec) {
+        if (scrubTargetSec != null) {
+            delay(900)
+            commitScrub()
+        }
+    }
+    // 1.0.6 OK 一下暂停再点播放（菜单隐藏时），不开菜单
+    fun togglePlay() {
+        val playing = if (playEngine == PlayEngine.EXO) {
+            player.isPlaying
+        } else {
+            nativeController.isPlaying
+        }
+        if (playing) {
+            if (playEngine == PlayEngine.EXO) player.pause()
+            else nativeController.pause()
+            isPlaying = false
+            stallHint = "已暂停 · 按 OK 继续播放"
+        } else {
+            if (playEngine == PlayEngine.EXO) player.play()
+            else nativeController.play()
+            isPlaying = true
+            stallHint = "播放中"
+        }
+    }
+
 
     fun report() {
         val ps = playSession ?: return
@@ -212,8 +323,16 @@ fun PlayerScreen(
         }
     }
 
+    var loadGen by remember { mutableIntStateOf(0) }
     suspend fun load(guid: String, bitrate: Long = 0, keepPosition: Double = -1.0) {
+        // 1.0.6 修切换线路卡顿/乱序：代际校验，旧取流后完成不覆盖新线路
+        val gen = ++loadGen
+        if (guid != currentGuid) {
+            triedEngines = emptySet()
+            manualEngineSwitch = false
+        }
         loadStartedAt = System.currentTimeMillis()
+        ttffStartedAt = loadStartedAt
         hasFirstFrame = false
         loading = true
         error = ""
@@ -225,6 +344,7 @@ fun PlayerScreen(
             if (cached != null) preloadedGuid = ""
             val ps = cached
                 ?: api.playSession(session, guid, currentTitle, bitrate)
+            if (gen != loadGen) return
             playSession = ps
             currentGuid = guid
             if (ps.title.isNotEmpty()) currentTitle = ps.title
@@ -241,8 +361,14 @@ fun PlayerScreen(
             ) {
                 builder.setMimeType(MimeTypes.APPLICATION_M3U8)
             }
-            val effectiveStart = if (startSec < skipIntroSec) {
-                skipIntroSec.toDouble()
+            // 短剧跳片头封顶（防全局 90 秒设置跳掉大半集）
+            val effectiveSkipIntro = ShortDrama.effectiveSkipIntroSec(
+                computeShortDrama(ps.durationSec),
+                skipIntroSec,
+                ps.durationSec,
+            )
+            val effectiveStart = if (startSec < effectiveSkipIntro) {
+                effectiveSkipIntro.toDouble()
             } else startSec
             if (playEngine == PlayEngine.EXO) {
                 player.setMediaItem(
@@ -257,7 +383,10 @@ fun PlayerScreen(
                 nativeNonce++
             }
             Diag.log("player", "开始播放 start=${startSec.toInt()}s wrapper=${ps.wrapper}")
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e
         } catch (e: ApiException) {
+            if (gen != loadGen) return
             error = e.userMessage()
             Diag.log("player", "取流失败 ${e.userMessage()}")
         } catch (e: Exception) {
@@ -267,11 +396,54 @@ fun PlayerScreen(
         }
     }
 
+    /** 切到指定集：上报当前进度后取流，短剧集数浮层由 effect 显示。 */
+    fun playEpisode(idx: Int) {
+        if (idx !in episodes.indices) return
+        report()
+        currentEpisode = idx
+        val ep = episodes[idx]
+        currentTitle = ep.title.ifEmpty { "第${idx + 1}集" }
+        scope.launch { load(ep.guid) }
+    }
+
+    /** 播完自动连播下一集（短剧与普通剧集一致）；无下一集明示播完。 */
+    fun playNextOnEnded() {
+        val next = currentEpisode + 1
+        if (next in episodes.indices) {
+            playEpisode(next)
+        } else if (computeShortDrama(durationSec) &&
+            episodes.isNotEmpty()
+        ) {
+            episodeBanner = "短剧已播完最后一集（共 ${episodes.size} 集）"
+        }
+    }
+
     /**
      * 失败升级链：先换线（逐条），再换引擎（安全模式→软件解码），
      * 都不行才报错。返回是否已安排重试。
      */
     fun escalate(reason: String): Boolean {
+        if (error.isNotEmpty()) return false
+        if (!hasFirstFrame) {
+            app.fnstream.mobile.core.Perf
+                .recordTtffFailure("点播", playEngine.label)
+        }
+        // 手动切引擎失败：立即切回上一个可播引擎，不先换线干等
+        if (manualEngineSwitch) {
+            val fallback = EngineFallback.next(
+                playEngine, triedEngines, lastPlayableEngine,
+            )
+            if (fallback != null) {
+                triedEngines = triedEngines + playEngine
+                stallHint = "$reason，自动切回可播引擎 ${fallback.label}…"
+                Diag.log("player", "$reason 手动切换失败回退 ${fallback.label}")
+                playEngine = fallback
+                manualEngineSwitch = false
+                scope.launch { load(currentGuid, keepPosition = positionSec) }
+                return true
+            }
+            manualEngineSwitch = false
+        }
         val lines = playSession?.lines.orEmpty()
         if (lines.size > 1 && autoLineAttempt < lines.size) {
             val line = lines[autoLineAttempt % lines.size]
@@ -282,7 +454,20 @@ fun PlayerScreen(
             scope.launch { load(currentGuid, line.bitrate, keepPosition = pos) }
             return true
         }
+        // 换线仍失败：逐个试未试过的引擎（EXO→MPV→IJK）
+        val fallback = EngineFallback.next(
+            playEngine, triedEngines, lastPlayableEngine,
+        )
+        if (fallback != null) {
+            triedEngines = triedEngines + playEngine
+            stallHint = "$reason，自动切换引擎 ${fallback.label}…"
+            Diag.log("player", "$reason 自动切换引擎 ${fallback.label}")
+            playEngine = fallback
+            scope.launch { load(currentGuid, keepPosition = positionSec) }
+            return true
+        }
         if (decodeMode == DecodeMode.HARDWARE_FIRST && !decodeDegraded) {
+            triedEngines = emptySet()
             decodeDegraded = true
             decodeMode = DecodeMode.SOFTWARE
             engineReloadPending = true
@@ -321,16 +506,20 @@ fun PlayerScreen(
 
             override fun onPlaybackStateChanged(state: Int) {
                 buffering = state == Player.STATE_BUFFERING
-                if (state == Player.STATE_READY) hasFirstFrame = true
+                if (state == Player.STATE_READY) {
+                    recordTtffOnce()
+                    hasFirstFrame = true
+                    markEnginePlayable()
+                }
                 if (state == Player.STATE_ENDED) {
-                    report()
-                    val next = currentEpisode + 1
-                    if (next in episodes.indices) {
-                        currentEpisode = next
-                        val ep = episodes[next]
-                        currentTitle = ep.title.ifEmpty { "第${next + 1}集" }
-                        scope.launch { load(ep.guid) }
-                    }
+                    playNextOnEnded()
+                }
+            }
+
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width > 0 && videoSize.height > 0) {
+                    videoWidth = videoSize.width
+                    videoHeight = videoSize.height
                 }
             }
 
@@ -382,7 +571,12 @@ fun PlayerScreen(
             report()
             player.removeListener(listener)
             player.removeAnalyticsListener(analytics)
-            player.release()
+            if (player === reusePlayer) {
+                // 交回预览持有（静音+低清限幅在预览重绑时恢复），不释放
+                PreviewHandoff.store(itemGuid, player, playSession)
+            } else {
+                player.release()
+            }
         }
     }
     DisposableEffect(Unit) {
@@ -417,7 +611,21 @@ fun PlayerScreen(
         lifecycleOwner.lifecycle.addObserver(observer)
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
-    LaunchedEffect(Unit) { load(itemGuid) }
+    LaunchedEffect(Unit) {
+        setFullscreen(true)
+        if (initialSession == null) {
+            load(itemGuid)
+        } else {
+            // 无缝续播：同一播放器解除静音与低清限幅，缓冲与进度不丢
+            player.volume = 1f
+            player.trackSelectionParameters =
+                player.trackSelectionParameters.buildUpon()
+                    .setMaxVideoSize(3840, 2160).build()
+            if (!player.isPlaying) player.play()
+            isPlaying = true
+            stallHint = "已从预览无缝续播"
+        }
+    }
     LaunchedEffect(currentGuid) { autoLineAttempt = 0; stallHint = "" }
 
     LaunchedEffect(player) {
@@ -505,45 +713,76 @@ fun PlayerScreen(
                     }
                 }
             }
-            // 跳片尾：剩余<=设置秒数自动下一集
-            if (skipOutroSec > 0 && durationSec > 0 && playingNow &&
-                durationSec - positionSec <= skipOutroSec &&
+            // 跳片尾：剩余<=有效秒数自动下一集（短剧封顶防误跳，
+            // 播完 ENDED 自动连播不受影响）
+            val effectiveSkipOutro = ShortDrama.effectiveSkipOutroSec(
+                computeShortDrama(durationSec), skipOutroSec, durationSec,
+            )
+            if (effectiveSkipOutro > 0 && durationSec > 0 && playingNow &&
+                durationSec - positionSec <= effectiveSkipOutro &&
                 currentEpisode in 0 until episodes.lastIndex) {
-                val idx = currentEpisode + 1
-                currentEpisode = idx
-                val ep = episodes[idx]
-                currentTitle = ep.title.ifEmpty { "第${idx + 1}集" }
-                scope.launch { load(ep.guid) }
+                playEpisode(currentEpisode + 1)
                 delay(2000)
             }
         }
     }
 
     val playFocus = remember { FocusRequester() }
+    val seekFocus = remember { FocusRequester() }
     val rootFocus = remember { FocusRequester() }
+    val errorFocus = remember { FocusRequester() }
+    LaunchedEffect(error) {
+        if (error.isNotEmpty()) {
+            runCatching { errorFocus.requestFocus() }
+        }
+    }
     val anySheet = showEpisodes || showLines || showSpeed || showTracks || showSkip
     // 返回分层关闭：弹层/信息/底部菜单先关并恢复焦点，再返回退出
     BackHandler {
         when {
+            scrubTargetSec != null -> scrubTargetSec = null
             showEpisodes -> showEpisodes = false
             showLines -> showLines = false
             showSpeed -> showSpeed = false
             showTracks -> showTracks = false
             showSkip -> showSkip = false
             showInfo -> showInfo = false
+            error.isNotEmpty() -> {
+                report()
+                onBack()
+            }
             controlsVisible -> {
                 controlsVisible = false
                 runCatching { rootFocus.requestFocus() }
             }
-            else -> onBack()
+            else -> {
+                report()
+                onBack()
+            }
+        }
+    }
+    // 短剧集数浮层：进集/切集短暂显示集数与切集方式
+    LaunchedEffect(shortDrama, currentEpisode) {
+        if (shortDrama && currentEpisode >= 0 && episodes.isNotEmpty()) {
+            episodeBanner = "短剧 · 第 ${currentEpisode + 1} 集 / " +
+                "共 ${episodes.size} 集 · 上下键切集"
+        }
+    }
+    LaunchedEffect(episodeBanner) {
+        if (episodeBanner.isNotEmpty()) {
+            delay(2500)
+            episodeBanner = ""
         }
     }
     // 弹层关闭焦点恢复到播放按钮；控制显隐与自动隐藏
-    LaunchedEffect(controlsVisible, anySheet, isPlaying) {
+    LaunchedEffect(controlsVisible, anySheet, isPlaying, scrubTargetSec != null) {
         if (anySheet) return@LaunchedEffect
         if (controlsVisible) {
-            runCatching { playFocus.requestFocus() }
-            if (isPlaying && error.isEmpty()) {
+            runCatching {
+                if (scrubTargetSec != null) seekFocus.requestFocus()
+                else playFocus.requestFocus()
+            }
+            if (isPlaying && error.isEmpty() && scrubTargetSec == null) {
                 delay(6000)
                 controlsVisible = false
             }
@@ -552,7 +791,10 @@ fun PlayerScreen(
         }
     }
     Box(
-        Modifier.fillMaxSize().background(Color.Black)
+        Modifier.fillMaxSize()
+            .background(
+                if (shortDrama) Color(0xFF101014) else Color.Black
+            )
             .focusRequester(rootFocus)
             .onPreviewKeyEvent { event ->
                 // 长按 OK 倍速播放（播放设置长按倍速，默认 3 倍），松开恢复
@@ -566,6 +808,19 @@ fun PlayerScreen(
                         } else {
                             nativeController.setSpeed(speed)
                         }
+                        return@onPreviewKeyEvent true
+                    }
+                    if (event.type == KeyEventType.KeyUp &&
+                        scrubTargetSec != null && !anySheet
+                    ) {
+                        commitScrub()
+                        return@onPreviewKeyEvent true
+                    }
+                    if (event.type == KeyEventType.KeyUp &&
+                        !controlsVisible && !anySheet && error.isEmpty()
+                    ) {
+                        // 短按 OK 暂停/播放（长按倍速已在上面吞掉 KeyUp）
+                        togglePlay()
                         return@onPreviewKeyEvent true
                     }
                     if (event.type == KeyEventType.KeyDown &&
@@ -602,73 +857,73 @@ fun PlayerScreen(
                         showInfo = !showInfo; true
                     }
                     KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
-                        if (playEngine == PlayEngine.EXO) {
-                            if (player.isPlaying) player.pause() else player.play()
-                        } else if (isPlaying) {
-                            nativeController.pause()
-                        } else {
-                            nativeController.play()
-                        }
-                        controlsVisible = true; true
+                        togglePlay(); true
                     }
                     KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
-                        if (playEngine == PlayEngine.EXO) {
-                            player.seekTo(player.currentPosition + 30_000)
-                        } else {
-                            nativeController.seekToSec(positionSec + 30)
-                        }
-                        controlsVisible = true; true
+                        scrubStep(1, 3); true
                     }
                     KeyEvent.KEYCODE_MEDIA_REWIND -> {
-                        if (playEngine == PlayEngine.EXO) {
-                            player.seekTo(
-                                (player.currentPosition - 30_000)
-                                    .coerceAtLeast(0)
-                            )
-                        } else {
-                            nativeController.seekToSec(
-                                (positionSec - 30).coerceAtLeast(0.0)
-                            )
-                        }
-                        controlsVisible = true; true
+                        scrubStep(-1, 3); true
                     }
                     KeyEvent.KEYCODE_DPAD_LEFT -> {
-                        if (!controlsVisible) {
-                            if (playEngine == PlayEngine.EXO) {
-                                player.seekTo(
-                                    (player.currentPosition - 10_000)
-                                        .coerceAtLeast(0)
-                                )
-                            } else {
-                                nativeController.seekToSec(
-                                    (positionSec - 10).coerceAtLeast(0.0)
-                                )
-                            }
-                            controlsVisible = true; true
+                        if ((!controlsVisible || scrubTargetSec != null) &&
+                            !anySheet
+                        ) {
+                            scrubStep(-1, event.nativeKeyEvent.repeatCount)
+                            true
                         } else {
                             false
                         }
                     }
                     KeyEvent.KEYCODE_DPAD_RIGHT -> {
-                        if (!controlsVisible) {
-                            if (playEngine == PlayEngine.EXO) {
-                                player.seekTo(player.currentPosition + 10_000)
+                        if ((!controlsVisible || scrubTargetSec != null) &&
+                            !anySheet
+                        ) {
+                            scrubStep(1, event.nativeKeyEvent.repeatCount)
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    KeyEvent.KEYCODE_DPAD_UP,
+                    KeyEvent.KEYCODE_DPAD_DOWN -> {
+                        val delta =
+                            if (event.key.nativeKeyCode ==
+                                KeyEvent.KEYCODE_DPAD_DOWN
+                            ) {
+                                1
                             } else {
-                                nativeController.seekToSec(positionSec + 10)
+                                -1
                             }
+                        if (!controlsVisible && !anySheet && shortDrama &&
+                            episodes.size > 1 && currentEpisode >= 0
+                        ) {
+                            // 短剧习惯：下键下一集、上键上一集；
+                            // 左右键仍是快退/快进，菜单键/OK 调菜单选集
+                            val target = ShortDrama.episodeStepTarget(
+                                currentEpisode, delta, episodes.size,
+                            )
+                            if (target >= 0) {
+                                playEpisode(target)
+                            } else {
+                                episodeBanner = if (delta > 0) {
+                                    "已经是最后一集（共 ${episodes.size} 集）"
+                                } else {
+                                    "已经是第一集"
+                                }
+                            }
+                            true
+                        } else if (!controlsVisible) {
                             controlsVisible = true; true
                         } else {
                             false
                         }
                     }
                     KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
-                    KeyEvent.KEYCODE_NUMPAD_ENTER,
-                    KeyEvent.KEYCODE_DPAD_UP, KeyEvent.KEYCODE_DPAD_DOWN -> {
-                        if (!controlsVisible) {
-                            controlsVisible = true; true
-                        } else {
-                            false
-                        }
+                    KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                        // 菜单隐藏时 OK 暂停/播放由 KeyUp 处理；
+                        // 菜单显示时 OK 激活聚焦按钮（不拦截）
+                        !controlsVisible
                     }
                     else -> false
                 }
@@ -684,7 +939,13 @@ fun PlayerScreen(
                     }
                 },
                 update = { view ->
-                    view.resizeMode = when (aspectMode) {
+                    // 1.0.6 修切解码后画面绑旧播放器黑屏：始终重绑当前 player
+                    if (view.player !== player) view.player = player
+                    view.resizeMode = if (shortDrama) {
+                        // 短剧竖屏在横屏居中完整显示，不裁切不拉伸
+                        androidx.media3.ui.AspectRatioFrameLayout
+                            .RESIZE_MODE_FIT
+                    } else when (aspectMode) {
                         1 -> androidx.media3.ui.AspectRatioFrameLayout
                             .RESIZE_MODE_ZOOM
                         2 -> androidx.media3.ui.AspectRatioFrameLayout
@@ -710,13 +971,16 @@ fun PlayerScreen(
                         startSec = nativeStartSec,
                         speed = speed,
                         controller = nativeController,
-                        onBuffering = {
-                            buffering = it
-                            if (!it) hasFirstFrame = true
-                        },
+                        onBuffering = { buffering = it },
                         onPlaying = {
                             isPlaying = it
-                            if (!it) report()
+                            if (it) {
+                                recordTtffOnce()
+                                hasFirstFrame = true
+                                markEnginePlayable()
+                            } else {
+                                report()
+                            }
                         },
                         onError = { msg ->
                             buffering = false
@@ -724,18 +988,13 @@ fun PlayerScreen(
                                 error = "$msg，换线与换引擎都试过了。可重试。"
                             }
                         },
-                        onEnded = {
-                            report()
-                            val next = currentEpisode + 1
-                            if (next in episodes.indices) {
-                                currentEpisode = next
-                                val ep = episodes[next]
-                                currentTitle =
-                                    ep.title.ifEmpty { "第${next + 1}集" }
-                                scope.launch { load(ep.guid) }
-                            }
-                        },
+                        onEnded = { playNextOnEnded() },
                         modifier = Modifier.fillMaxSize(),
+                        forceFitPortrait = shortDrama,
+                        onVideoSize = { w, h ->
+                            videoWidth = w
+                            videoHeight = h
+                        },
                     )
                 }
             }
@@ -766,6 +1025,25 @@ fun PlayerScreen(
                         .background(
                             Color(0x99000000),
                             androidx.compose.foundation.shape.RoundedCornerShape(10.dp),
+                        )
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                )
+            }
+        }
+        if (episodeBanner.isNotEmpty() && error.isEmpty()) {
+            Box(
+                Modifier.fillMaxSize().padding(top = 36.dp),
+                contentAlignment = Alignment.TopCenter,
+            ) {
+                Text(
+                    episodeBanner,
+                    color = Color.White,
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier
+                        .background(
+                            Color(0x99000000),
+                            androidx.compose.foundation.shape
+                                .RoundedCornerShape(10.dp),
                         )
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                 )
@@ -814,6 +1092,9 @@ fun PlayerScreen(
                             "音频解码器：${DecodeSelect.describe(audioDecoderName)}",
                             color = TextMain,
                         )
+                    }
+                    if (nativeController.audioInfo.isNotEmpty()) {
+                        Text(nativeController.audioInfo, color = TextMain)
                     }
                     Text(
                         "分辨率：" + if (playEngine == PlayEngine.EXO) {
@@ -871,16 +1152,38 @@ fun PlayerScreen(
                             scope.launch {
                                 load(currentGuid, keepPosition = positionSec)
                             }
-                        })
+                        }, focusRequester = errorFocus)
                         if ((playSession?.lines?.size ?: 0) > 1) {
                             TvButton("换线路", onClick = { showLines = true })
                         }
-                        TvButton("返回", onClick = onBack)
                     }
+                    Spacer(Modifier.height(10.dp))
+                    Text("按遥控返回键回上一页", color = TextSub)
                 }
             }
         }
 
+        scrubTargetSec?.let { target ->
+            Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                Column(
+                    Modifier.background(Color(0xCC141418), androidx.compose.foundation.shape.RoundedCornerShape(16.dp))
+                        .padding(horizontal = 28.dp, vertical = 16.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
+                ) {
+                    Text(
+                        "${if (target >= positionSec) "▶▶" else "◀◀"} " +
+                            "${formatTime(target)} / ${formatTime(durationSec)}",
+                        color = Color.White,
+                        style = MaterialTheme.typography.headlineMedium,
+                    )
+                    Text(
+                        "左右继续拉动 · 停手或 OK 落点 · 返回取消",
+                        color = Color(0xFFD6DEE8),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+            }
+        }
         if (controlsVisible && error.isEmpty()) {
             Column(Modifier.fillMaxSize()) {
                 Row(
@@ -890,10 +1193,15 @@ fun PlayerScreen(
                         .padding(horizontal = 8.dp, vertical = 4.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    TvButton("返回", onClick = { report(); onBack() })
-                    Spacer(Modifier.width(12.dp))
                     Text(
-                        currentTitle,
+                        if (shortDrama && currentEpisode >= 0 &&
+                            episodes.isNotEmpty()
+                        ) {
+                            "$currentTitle · 短剧第 ${currentEpisode + 1}/" +
+                                "${episodes.size} 集"
+                        } else {
+                            currentTitle
+                        },
                         color = Color.White,
                         style = MaterialTheme.typography.titleMedium,
                         maxLines = 1,
@@ -911,46 +1219,24 @@ fun PlayerScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(12.dp),
                     ) {
-                        TvButton(
-                            if (isPlaying) "暂停" else "播放",
-                            onClick = {
-                                if (playEngine == PlayEngine.EXO) {
-                                    if (player.isPlaying) {
-                                        player.pause()
-                                    } else {
-                                        player.play()
-                                    }
-                                } else if (isPlaying) {
-                                    nativeController.pause()
-                                } else {
-                                    nativeController.play()
-                                }
-                            },
-                            focusRequester = playFocus,
+                        Text(
+                            if (isPlaying) "▶ 播放中 · OK 暂停" else "⏸ 已暂停 · OK 播放",
+                            color = Color.White,
                         )
                         Text(
-                            "${formatTime(positionSec)} / ${formatTime(durationSec)}",
-                            color = Color.White,
+                            "${formatTime(scrubTargetSec ?: positionSec)} / ${formatTime(durationSec)}" +
+                                if (scrubTargetSec != null) " · 拉动中，停手/OK 落点" else "",
+                            color = if (scrubTargetSec != null) Accent else Color.White,
                         )
                         Spacer(Modifier.weight(1f))
                         if (currentEpisode > 0) {
                             TvButton("上一集", onClick = {
-                                report()
-                                val idx = currentEpisode - 1
-                                currentEpisode = idx
-                                val ep = episodes[idx]
-                                currentTitle = ep.title.ifEmpty { "第${idx + 1}集" }
-                                scope.launch { load(ep.guid) }
+                                playEpisode(currentEpisode - 1)
                             })
                         }
                         if (currentEpisode in 0 until episodes.lastIndex) {
                             TvButton("下一集", onClick = {
-                                report()
-                                val idx = currentEpisode + 1
-                                currentEpisode = idx
-                                val ep = episodes[idx]
-                                currentTitle = ep.title.ifEmpty { "第${idx + 1}集" }
-                                scope.launch { load(ep.guid) }
+                                playEpisode(currentEpisode + 1)
                             })
                         }
                     }
@@ -973,6 +1259,7 @@ fun PlayerScreen(
                             TvButton(
                                 "倍速 ${speed}x",
                                 onClick = { showSpeed = true },
+                                focusRequester = playFocus,
                             )
                         }
                         item {
@@ -992,10 +1279,14 @@ fun PlayerScreen(
                             TvButton(
                                 "引擎 ${playEngine.label}",
                                 onClick = {
+                                    if (hasFirstFrame || isPlaying) {
+                                        lastPlayableEngine = playEngine
+                                    }
                                     playEngine = playEngine.next()
-                                    EnginePrefs.save(context, playEngine)
+                                    triedEngines = setOf(playEngine)
+                                    manualEngineSwitch = true
                                     stallHint =
-                                        "已切换引擎：${playEngine.label}"
+                                        "已切换引擎：${playEngine.label}（失败自动切回）"
                                     scope.launch {
                                         load(
                                             currentGuid,
@@ -1021,26 +1312,13 @@ fun PlayerScreen(
                         }
                         item {
                             TvButton(
-                                "安全模式",
-                                selected = safeMode,
-                                onClick = {
-                                    safeMode = !safeMode
-                                    playerPrefs.edit()
-                                        .putBoolean("safe_mode", safeMode)
-                                        .apply()
-                                    engineReloadPending = true
-                                    stallHint = if (safeMode) {
-                                        "已开启安全模式（限 720p）"
-                                    } else {
-                                        "已关闭安全模式"
-                                    }
-                                },
-                            )
-                        }
-                        item {
-                            TvButton(
                                 "缩放 ${PlaybackPrefs.scaleLabel(aspectMode)}",
                                 onClick = {
+                                    if (shortDrama) {
+                                        stallHint =
+                                            "短剧竖屏完整显示，缩放不生效"
+                                        return@TvButton
+                                    }
                                     aspectMode = (aspectMode + 1) % 3
                                     PlaybackPrefs.saveScaleMode(
                                         context, aspectMode,
@@ -1059,30 +1337,16 @@ fun PlayerScreen(
                                 onClick = { showInfo = !showInfo },
                             )
                         }
-                        item {
-                            TvButton(
-                                if (isFullscreen) "退出全屏" else "全屏",
-                                onClick = { setFullscreen(!isFullscreen) },
-                            )
-                        }
                     }
                     Spacer(Modifier.height(6.dp))
-                    Slider(
-                        value = if (durationSec > 0)
-                            (positionSec / durationSec).toFloat().coerceIn(0f, 1f)
-                        else 0f,
-                        onValueChange = { fraction ->
-                            if (durationSec > 0) {
-                                val target = fraction * durationSec
-                                positionSec = target
-                                if (playEngine == PlayEngine.EXO) {
-                                    player.seekTo((target * 1000).toLong())
-                                } else {
-                                    nativeController.seekToSec(target)
-                                }
-                            }
-                        },
-                        modifier = Modifier.fillMaxWidth(),
+                    SeekBar(
+                        positionSec = scrubTargetSec ?: positionSec,
+                        durationSec = durationSec,
+                        scrubbing = scrubTargetSec != null,
+                        focusRequester = seekFocus,
+                        onPreview = { scrubTargetSec = it; controlsVisible = true },
+                        onStep = { dir, repeat -> scrubStep(dir, repeat) },
+                        onCommit = { commitScrub(it) },
                     )
                 }
             }
@@ -1100,10 +1364,7 @@ fun PlayerScreen(
                         selected = index == currentEpisode,
                         onClick = {
                             showEpisodes = false
-                            report()
-                            currentEpisode = index
-                            currentTitle = ep.title.ifEmpty { "第${index + 1}集" }
-                            scope.launch { load(ep.guid) }
+                            playEpisode(index)
                         },
                         focusRequester = if (index == currentEpisode.coerceAtLeast(0)) {
                             firstFocus
@@ -1128,6 +1389,9 @@ fun PlayerScreen(
                         onClick = {
                             showLines = false
                             error = ""
+                            autoLineAttempt = 0
+                            triedEngines = emptySet()
+                            manifestRetried = false
                             val pos = positionSec
                             scope.launch {
                                 load(currentGuid, line.bitrate, keepPosition = pos)
@@ -1250,6 +1514,13 @@ fun PlayerScreen(
             val firstFocus = remember { FocusRequester() }
             LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                if (shortDrama) {
+                    Text(
+                        "短剧：跳片头/片尾按集长封顶防误跳，" +
+                            "播完自动连播下一集，上下键切集",
+                        color = Accent,
+                    )
+                }
                 Text("片头跳过 ${skipIntroSec} 秒（起播自动跳）", color = TextMain)
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     listOf(0, 30, 60, 90, 120).forEach { v ->
@@ -1277,6 +1548,117 @@ fun PlayerScreen(
                         )
                     }
                 }
+            }
+        }
+    }
+}
+
+/**
+ * 可拉动进度条（1.0.7）：遥控聚焦后左右拉动预览、OK 落点；
+ * 触摸/鼠标可拖动或点按定位，松手落点。叠视频层保留深色底，
+ * 进度色随主题 accent。
+ */
+@Composable
+private fun SeekBar(
+    positionSec: Double,
+    durationSec: Double,
+    scrubbing: Boolean,
+    focusRequester: FocusRequester,
+    onPreview: (Double) -> Unit,
+    onStep: (Int, Int) -> Unit,
+    onCommit: (Double) -> Unit,
+) {
+    var focused by remember { mutableStateOf(false) }
+    val latestPosition by androidx.compose.runtime.rememberUpdatedState(positionSec)
+    val fraction = SeekScrub.secToFraction(positionSec, durationSec)
+    Column(Modifier.fillMaxWidth()) {
+        Row(Modifier.fillMaxWidth()) {
+            Text(
+                formatTime(positionSec),
+                color = if (scrubbing || focused) Accent else Color.White,
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            Spacer(Modifier.weight(1f))
+            Text(
+                if (focused) "左右拉动 · OK 落点" else formatTime(durationSec),
+                color = Color(0xFFD6DEE8),
+                style = MaterialTheme.typography.bodyMedium,
+            )
+        }
+        Spacer(Modifier.height(4.dp))
+        Box(
+            Modifier.fillMaxWidth()
+                .height(if (focused || scrubbing) 22.dp else 14.dp)
+                .focusRequester(focusRequester)
+                .onPreviewKeyEvent { event ->
+                    if (event.type != KeyEventType.KeyDown) {
+                        return@onPreviewKeyEvent false
+                    }
+                    when (event.key.nativeKeyCode) {
+                        KeyEvent.KEYCODE_DPAD_LEFT -> {
+                            onStep(-1, event.nativeKeyEvent.repeatCount); true
+                        }
+                        KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                            onStep(1, event.nativeKeyEvent.repeatCount); true
+                        }
+                        KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
+                        KeyEvent.KEYCODE_NUMPAD_ENTER -> {
+                            onCommit(positionSec); true
+                        }
+                        else -> false
+                    }
+                }
+                .onFocusChanged { focused = it.isFocused }
+                .focusable()
+                .pointerInput(durationSec) {
+                    if (durationSec > 0) {
+                        detectTapGestures { offset ->
+                            onCommit(SeekScrub.fractionToSec(
+                                offset.x / size.width, durationSec))
+                        }
+                    }
+                }
+                .pointerInput(durationSec) {
+                    if (durationSec > 0) {
+                        detectDragGestures(
+                            onDragStart = { offset ->
+                                onPreview(SeekScrub.fractionToSec(
+                                    offset.x / size.width, durationSec))
+                            },
+                            onDragEnd = { onCommit(latestPosition) },
+                            onDragCancel = { onCommit(latestPosition) },
+                        ) { change, _ ->
+                            change.consume()
+                            onPreview(SeekScrub.fractionToSec(
+                                change.position.x / size.width, durationSec))
+                        }
+                    }
+                },
+            contentAlignment = Alignment.CenterStart,
+        ) {
+            Box(
+                Modifier.fillMaxWidth()
+                    .height(if (focused || scrubbing) 8.dp else 5.dp)
+                    .background(Color(0x66FFFFFF),
+                        androidx.compose.foundation.shape.RoundedCornerShape(4.dp))
+            )
+            Box(
+                Modifier.fillMaxWidth(fraction.coerceAtLeast(0.001f))
+                    .height(if (focused || scrubbing) 8.dp else 5.dp)
+                    .background(Accent,
+                        androidx.compose.foundation.shape.RoundedCornerShape(4.dp))
+            )
+            // 拖动手柄：按比例定位
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Spacer(Modifier.fillMaxWidth(fraction.coerceIn(0f, 0.98f)))
+                Box(
+                    Modifier.width(if (focused || scrubbing) 18.dp else 12.dp)
+                        .height(if (focused || scrubbing) 18.dp else 12.dp)
+                        .background(
+                            if (focused || scrubbing) Accent else Color.White,
+                            androidx.compose.foundation.shape.CircleShape,
+                        )
+                )
             }
         }
     }

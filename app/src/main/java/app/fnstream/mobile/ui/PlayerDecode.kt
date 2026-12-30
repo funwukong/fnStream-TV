@@ -1,11 +1,19 @@
 package app.fnstream.mobile.ui
 
 import android.content.Context
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
+import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
+import app.fnstream.mobile.core.DecodeCapability
 import app.fnstream.mobile.core.DecodeMode
+import app.fnstream.mobile.core.DecodePolicy
 import app.fnstream.mobile.core.DecodeSelect
+import app.fnstream.mobile.core.Diag
+import app.fnstream.mobile.core.PerfPolicy
 
 /**
  * 解码模式存取 + Media3 渲染器工厂（点播/预览/直播共用同一条路）。
@@ -59,3 +67,161 @@ fun decodeRenderersFactory(
                     .ifEmpty { all }
             }
         )
+
+/**
+ * EXO 缓冲：1.0.2 大缓冲上限抗真4K抖动；1.0.5 起播门槛分档下调
+ * （点播 0.8s/直播 0.5s，旧 2.5s 人为延迟），音频走媒体流+焦点。
+ */
+fun ExoPlayer.Builder.applyTv4kDefaults(
+    live: Boolean = false, lastRebufferCount: Int = 0,
+): ExoPlayer.Builder {
+    val tier = PerfPolicy.bufferTier(live)
+    val auto = DecodePolicy.exoBuffer(live, lastRebufferCount)
+    return setLoadControl(
+        DefaultLoadControl.Builder()
+            .setBufferDurationsMs(tier.minMs, tier.maxMs, auto.startMs, auto.rebufferMs)
+            .setPrioritizeTimeOverSizeThresholds(true)
+            .build()
+    ).setAudioAttributes(
+        AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .build(),
+        true,
+    )
+}
+
+
+/**
+ * 本机硬解上限探测（1.0.11 真4K解码方案）：枚举 MediaCodecList
+ * 硬件解码器（AVC/HEVC/VP9/AV1），取 VideoCapabilities 实际上限
+ * 与 isSizeSupported(3840,2160)；鸿蒙电视 UI 可能是 1080p 渲染面，
+ * 不能拿屏幕分辨率当解码上限，必须问解码器本身。结果缓存，
+ * 探测失败回未知（不限制，维持旧行为）。
+ */
+object DecodeCapProbe {
+    @Volatile private var cached: DecodeCapability.Cap? = null
+
+    fun cap(context: Context? = null): DecodeCapability.Cap {
+        cached?.let { return it }
+        val result = runCatching {
+            var maxW = 0
+            var maxH = 0
+            var supports8k = false
+            var uhd60 = false
+            val mimes = listOf(
+                "video/avc", "video/hevc", "video/x-vnd.on2.vp9",
+                "video/av01",
+            )
+            val list = android.media.MediaCodecList(
+                android.media.MediaCodecList.REGULAR_CODECS,
+            )
+            for (info in list.codecInfos) {
+                if (info.isEncoder) continue
+                if (!DecodeSelect.isHardwareDecoder(info.name)) continue
+                for (mime in mimes) {
+                    if (mime !in info.supportedTypes) continue
+                    val vc = runCatching {
+                        info.getCapabilitiesForType(mime).videoCapabilities
+                    }.getOrNull() ?: continue
+                    if (vc.isSizeSupported(
+                            DecodeCapability.UHD_W,
+                            DecodeCapability.UHD_H,
+                        )
+                    ) {
+                        maxW = maxOf(maxW, DecodeCapability.UHD_W)
+                        maxH = maxOf(maxH, DecodeCapability.UHD_H)
+                    }
+                    if (vc.isSizeSupported(
+                            DecodeCapability.UHD8K_W,
+                            DecodeCapability.UHD8K_H,
+                        )
+                    ) supports8k = true
+                    // 3840×2160@60 探测（EasyTV 要点）：帧率达不到
+                    // 60 的 4K 档降档选，不硬扛卡死
+                    if (runCatching {
+                            vc.areSizeAndRateSupported(
+                                DecodeCapability.UHD_W,
+                                DecodeCapability.UHD_H, 60.0,
+                            )
+                        }.getOrDefault(false)
+                    ) uhd60 = true
+                    maxW = maxOf(maxW, vc.supportedWidths.upper)
+                    maxH = maxOf(maxH, vc.supportedHeights.upper)
+                }
+            }
+            // display 门：面板物理模式最大值（非 UI 渲染面）
+            var dispW = 0
+            var dispH = 0
+            if (context != null) {
+                runCatching {
+                    val wm = context.getSystemService(
+                        Context.WINDOW_SERVICE,
+                    ) as android.view.WindowManager
+                    @Suppress("DEPRECATION")
+                    val modes = wm.defaultDisplay.supportedModes
+                    for (m in modes) {
+                        dispW = maxOf(dispW, m.physicalWidth)
+                        dispH = maxOf(dispH, m.physicalHeight)
+                    }
+                }
+            }
+            val kirin = DecodeCapability.isKirin(
+                android.os.Build.SOC_MANUFACTURER.orEmpty(),
+                android.os.Build.SOC_MODEL.orEmpty(),
+                android.os.Build.HARDWARE.orEmpty(),
+                android.os.Build.MANUFACTURER.orEmpty(),
+            )
+            DecodeCapability.Cap(
+                maxW, maxH, supports8k, uhd60, dispW, dispH, kirin,
+            )
+        }.getOrDefault(DecodeCapability.Cap(0, 0))
+        Diag.log("decode", DecodeCapability.describe(result))
+        cached = result
+        return result
+    }
+}
+
+/**
+ * EXO 按本机硬解上限封顶选档：不支持真4K 时 HLS 自动选
+ * ≤上限档（1080p 等），不再硬选 3840×2160 档解码失败黑屏；
+ * 只有 4K 一档时选档无档可落会抛错，走既有切引擎/切线链，
+ * MPV 侧 mediacodec-copy+降分辨率兜底。
+ */
+fun ExoPlayer.applyDecodeCap(
+    context: Context? = null,
+    mode: DecodeMode = DecodeMode.HARDWARE_FIRST,
+) {
+    // TRACK_LIMIT 约束+放开最高码率（EasyTV 要点自研）：分辨率
+    // 按能力封顶，码率不封顶并强制最高支持档，自适应降级
+    // 由既有卡死看门狗切引擎/切线完成；软解封顶 1080。
+    val max = DecodeCapability.exoMaxVideoSize(
+        DecodeCapProbe.cap(context),
+        software = mode == DecodeMode.SOFTWARE,
+    )
+    val b = trackSelectionParameters.buildUpon()
+        .setMaxVideoBitrate(Int.MAX_VALUE)
+        .setForceHighestSupportedBitrate(true)
+    if (max != null) b.setMaxVideoSize(max.first, max.second)
+    trackSelectionParameters = b.build()
+}
+
+
+/**
+ * 隧道播放（1.0.11）：DefaultTrackSelector 绑定音频会话开启
+ * tunneling，硬解帧经 SurfaceView 直达合成器不回拷 CPU，
+ * 真4K 直播降合成开销；不支持的设备 Media3 自动不用隧道。
+ */
+fun tunnelingTrackSelector(
+    context: Context, enabled: Boolean = true,
+): androidx.media3.exoplayer.trackselection.DefaultTrackSelector {
+    val selector =
+        androidx.media3.exoplayer.trackselection
+            .DefaultTrackSelector(context)
+    selector.setParameters(
+        selector.parameters.buildUpon()
+            .setTunnelingEnabled(enabled)
+            .build(),
+    )
+    return selector
+}

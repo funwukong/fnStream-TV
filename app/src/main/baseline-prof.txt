@@ -1,0 +1,18 @@
+# fnStream TV 1.0.5 启动路径 Baseline Profile（手写启动类清单，
+# 无真机生成条件；profileinstaller 侧载时装入 ART。真机生成后替换。）
+HSPLapp/fnstream/mobile/MainActivity;-><init>()V
+Lapp/fnstream/mobile/MainActivity;
+HSPLapp/fnstream/mobile/ui/AppKt;-><init>()V
+Lapp/fnstream/mobile/ui/AppKt;
+HSPLapp/fnstream/mobile/ui/CommonKt;-><init>()V
+Lapp/fnstream/mobile/ui/CommonKt;
+HSPLapp/fnstream/mobile/core/SessionStore;-><init>()V
+Lapp/fnstream/mobile/core/SessionStore;
+HSPLapp/fnstream/mobile/core/FnApi;-><init>()V
+Lapp/fnstream/mobile/core/FnApi;
+HSPLapp/fnstream/mobile/core/Startup;-><init>()V
+Lapp/fnstream/mobile/core/Startup;
+HSPLapp/fnstream/mobile/core/PosterMatch;-><init>()V
+Lapp/fnstream/mobile/core/PosterMatch;
+HSPLapp/fnstream/mobile/core/Perf;-><init>()V
+Lapp/fnstream/mobile/core/Perf;

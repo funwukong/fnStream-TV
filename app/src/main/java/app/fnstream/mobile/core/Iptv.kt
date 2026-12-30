@@ -10,7 +10,61 @@ data class IptvChannel(
     val tvgId: String = "",
     /** 订阅头 x-tvg-url/url-tvg 的 XMLTV 地址（同订阅频道共用）。 */
     val epgUrl: String = "",
+    val tvgName: String = "",
+    /** 来源：sub=app 直接订阅，fpk=飞流直播（NAS 测活活线）。 */
+    val source: String = "sub",
+    /** 线路要求的 User-Agent / Referer（fpk 随线下发，播放时带上）。 */
+    val ua: String = "",
+    val referer: String = "",
+    /** fpk 接口附带的当前/下一节目（无则空）。 */
+    val epgNow: String = "",
+    val epgNext: String = "",
 )
+
+
+/**
+ * 直播广告分类/频道过滤（纯逻辑，可单测）：订阅源里混入的
+ * 作者/捐赠/卖软件类广告条目，fpk 与 app 直接订阅两来源都过滤。
+ * 归一化去空格符号、全角转半角、大小写不敏感后做包含匹配；
+ * 短语均为完整广告话术，正常 4K 频道（如 CCTV-4K、4K频道分组）
+ * 不含完整短语，不误杀。
+ */
+object LiveAdFilter {
+    private val PHRASES = listOf(
+        "软件作者", "资源宝藏库", "制作维护", "捐赠5元获取",
+        "频道密码", "捐赠10元可获取", "4K高清影视软件2个",
+        "最新本版电视家", "捐赠30元可获取", "最新港澳台直播",
+        "65元U盘版港澳台软件", "包稳定流畅长期能用",
+        "含10个电视应用", "捐赠后留言领取", "感谢支持",
+    )
+
+    /** 归一化：全角转半角、小写、只留字母数字（含中文）。 */
+    fun normalize(text: String): String = buildString {
+        for (c in text) {
+            val half = when (c) {
+                in '０'..'９' -> '0' + (c - '０')
+                in 'Ａ'..'Ｚ' -> 'A' + (c - 'Ａ')
+                in 'ａ'..'ｚ' -> 'a' + (c - 'ａ')
+                else -> c
+            }
+            if (half.isLetterOrDigit()) append(half.lowercaseChar())
+        }
+    }
+
+    private val normalizedPhrases = PHRASES.map { normalize(it) }
+
+    /** 频道名或分类命中任一广告短语即广告条目。 */
+    fun isAd(name: String, group: String): Boolean {
+        val n = normalize(name)
+        val g = normalize(group)
+        return normalizedPhrases.any { it in n || it in g }
+    }
+
+    fun isAd(channel: IptvChannel): Boolean = isAd(channel.name, channel.group)
+
+    fun filter(channels: List<IptvChannel>): List<IptvChannel> =
+        channels.filterNot { isAd(it) }
+}
 
 /**
  * IPTV 订阅解析（纯逻辑，可单测）：支持 m3u（#EXTM3U 头 x-tvg-url/
@@ -23,27 +77,31 @@ object IptvParser {
     private const val MAX_CHANNELS = 10_000
     private val SCHEMES = listOf("http://", "https://", "rtsp://", "rtmp://")
 
-    fun parse(text: String): List<IptvChannel> {
+    fun parse(text: String, baseUrl: String = ""): List<IptvChannel> {
         val clean = text.removePrefix("\uFEFF")
         val isM3u = clean.lineSequence().any {
             val t = it.trim()
             t.startsWith("#EXTM3U", true) || t.startsWith("#EXTINF", true)
         }
-        val raw = if (isM3u) parseM3u(clean) else parseTxt(clean)
+        val raw = if (isM3u) parseM3u(clean, baseUrl) else parseTxt(clean)
         val seen = HashSet<String>()
-        return raw.filter { seen.add(it.name + "\n" + it.url) }
-            .take(MAX_CHANNELS)
+        return borrowChannelLogos(
+            LiveAdFilter.filter(raw)
+                .filter { seen.add(it.name + "\n" + it.url) }
+                .take(MAX_CHANNELS)
+        )
     }
 
     private fun isStreamUrl(s: String): Boolean =
         SCHEMES.any { s.startsWith(it, true) } && !s.contains(' ')
 
-    private fun parseM3u(text: String): List<IptvChannel> {
+    private fun parseM3u(text: String, baseUrl: String = ""): List<IptvChannel> {
         val out = mutableListOf<IptvChannel>()
         var pendingName = ""
         var pendingGroup = ""
         var pendingLogo = ""
         var pendingTvgId = ""
+        var pendingTvgName = ""
         var extGrp = ""
         var epgUrl = ""
         for (rawLine in text.lineSequence()) {
@@ -64,8 +122,12 @@ object IptvParser {
                 }
                 line.startsWith("#EXTINF", true) -> {
                     pendingGroup = attr(line, "group-title")
-                    pendingLogo = attr(line, "tvg-logo")
+                    pendingLogo = listOf(
+                        "tvg-logo", "logo", "channel-logo", "icon",
+                    ).map { cleanLogoUrl(attr(line, it), baseUrl) }
+                        .firstOrNull { it.isNotEmpty() }.orEmpty()
                     pendingTvgId = attr(line, "tvg-id")
+                    pendingTvgName = attr(line, "tvg-name")
                     val comma = commaOutsideQuotes(line)
                     pendingName = if (comma >= 0) {
                         line.substring(comma + 1).trim()
@@ -88,30 +150,26 @@ object IptvParser {
                             logo = pendingLogo,
                             tvgId = pendingTvgId,
                             epgUrl = epgUrl,
+                            tvgName = pendingTvgName,
                         )
                     }
                     pendingName = ""; pendingGroup = ""; pendingLogo = ""
-                    pendingTvgId = ""
+                    pendingTvgId = ""; pendingTvgName = ""
                 }
             }
         }
         return out
     }
 
-    /** 取 #EXTINF 属性值：key="value" 或 key=value 两种形态。 */
+    /** 取 #EXTINF 属性值：双引号/单引号/无引号，key 词边界。 */
     private fun attr(line: String, key: String): String {
-        val idx = line.indexOf(key, ignoreCase = true)
-        if (idx < 0) return ""
-        var i = idx + key.length
-        while (i < line.length && (line[i] == ' ' || line[i] == '=')) i++
-        if (i >= line.length) return ""
-        return if (line[i] == '"') {
-            val end = line.indexOf('"', i + 1)
-            if (end < 0) line.substring(i + 1).trim()
-            else line.substring(i + 1, end).trim()
-        } else {
-            line.substring(i).takeWhile { it != ' ' && it != ',' }.trim()
-        }
+        val regex = Regex(
+            "(?i)(?:^|[\\s,])" + Regex.escape(key) +
+                "\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s,]+))"
+        )
+        val m = regex.find(line) ?: return ""
+        return m.groupValues[1].ifEmpty { m.groupValues[2] }
+            .ifEmpty { m.groupValues[3] }.trim()
     }
 
     private fun commaOutsideQuotes(line: String): Int {

@@ -42,6 +42,11 @@ class TimedCache<K, V>(
     fun contains(key: K): Boolean = get(key) != null
 
     @Synchronized
+    fun clear() {
+        map.clear()
+    }
+
+    @Synchronized
     fun size(): Int = map.size
 }
 

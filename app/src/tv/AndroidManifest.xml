@@ -9,6 +9,13 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LEANBACK_LAUNCHER" />
             </intent-filter>
+            <!-- 恢复普通 LAUNCHER 双入口：只留 leanback 时部分盒子设置-应用
+                 列表不显示本应用，残留删不掉、定责困难。双入口确保桌面与
+                 设置列表都可见可卸载（桌面可能出现两个入口，属取舍）。 -->
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
         </activity>
     </application>
 </manifest>

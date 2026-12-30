@@ -1,3 +1,6 @@
+import java.io.File
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
@@ -9,25 +12,52 @@ android {
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "app.fnstream.mobile.tv"
+        // 1.0.1 换新包名绕开旧包残留：旧包名 app.fnstream.mobile.tv 被远端
+        // CI 临时签名包占住且盒子设置列表找不到、删不掉，签名不一致装不上。
+        // 新包名 app.fnstream.tv 与旧残留互不影响，可直接安装（需重新配对订阅）。
+        applicationId = "app.fnstream.tv"
         // TV 盒子只打包 arm64-v8a + armeabi-v7a（IJK/MPV 原生库双 ABI，
         // 不带 x86/x86_64 控制包体积）
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         minSdk = 26
         targetSdk = 35
-        versionCode = 100
-        versionName = "1.0.0"
+        versionCode = 112
+        versionName = "1.0.12"
         buildConfigField("boolean", "IS_TV", "true")
     }
 
     signingConfigs {
-        // 固定 QA 签名：后续 QA 包同签名可覆盖升级保留数据。
-        // 0.1.0 首包签名密钥不在本机，装 0.1.1 前需先卸载 0.1.0（未登录成功，无数据损失）。
+        // QA/debug 签名（并行包名 .qa 专用，不签正式包）。
         getByName("debug") {
             storeFile = file("../qa-debug.keystore")
             storePassword = "android"
             keyAlias = "androiddebugkey"
             keyPassword = "android"
+        }
+        // 正式签名：唯一固定钥匙，仓外保管，绝不入仓、绝不现生成。
+        // 证书 SHA-256: b5d6b5909b2620e7207d29813e8f9f952b06fbfc0cb721f1a9171bc0edf8ea63
+        // 来源二选一：环境变量 FNSTREAM_TV_KEYSTORE / FNSTREAM_TV_STORE_PASSWORD /
+        // FNSTREAM_TV_KEY_ALIAS / FNSTREAM_TV_KEY_PASSWORD（CI 用 GitHub Secrets 注入），
+        // 或仓外属性文件 FNSTREAM_TV_SIGNING_PROPERTIES 指向的路径
+        // （默认 ~/.config/fnstream-tv/signing.properties，含 storeFile/storePassword/
+        // keyAlias/keyPassword）。两者都没有时 release 产出未签名包，不许拿临时
+        // debug 签名冒充正式包（远端 CI 临时签名包与正式包签名不一致、装不上，
+        // 就是这么来的）。
+        create("release") {
+            val propsFile = System.getenv("FNSTREAM_TV_SIGNING_PROPERTIES")
+                ?.let { File(it) }
+                ?: File(System.getProperty("user.home"), ".config/fnstream-tv/signing.properties")
+            val props = Properties()
+            if (propsFile.isFile) propsFile.inputStream().use { props.load(it) }
+            fun cfg(env: String, key: String): String? =
+                System.getenv(env)?.takeIf { it.isNotBlank() } ?: props.getProperty(key)
+            val ks = cfg("FNSTREAM_TV_KEYSTORE", "storeFile")
+            if (ks != null && File(ks).isFile) {
+                storeFile = File(ks)
+                storePassword = cfg("FNSTREAM_TV_STORE_PASSWORD", "storePassword")
+                keyAlias = cfg("FNSTREAM_TV_KEY_ALIAS", "keyAlias")
+                keyPassword = cfg("FNSTREAM_TV_KEY_PASSWORD", "keyPassword")
+            }
         }
     }
 
@@ -45,10 +75,13 @@ android {
             versionNameSuffix = "-qa"
         }
         release {
-            // 本地存在 qa-debug.keystore 时用它签正式包（与 QA 同签名）；
-            // 密钥不入仓，公开克隆无密钥时产出未签名包需自行签名。
-            if (file("../qa-debug.keystore").exists()) {
-                signingConfig = signingConfigs.getByName("debug")
+            // 只用仓外固定正式钥匙签名；没配钥匙时产出未签名包并明示，
+            // 不再回退 qa-debug/临时签名，避免再出签名不一致装不上的包。
+            val rel = signingConfigs.getByName("release")
+            if (rel.storeFile != null) {
+                signingConfig = rel
+            } else {
+                logger.warn("fnStream TV: 未配置正式签名钥匙（FNSTREAM_TV_KEYSTORE 或仓外 signing.properties），release 将产出未签名包，不可直接安装发布。")
             }
             // 批次A：R8 混淆+资源收缩（keep 规则见 proguard-rules.pro，
             // 三引擎 JNI/反射面已保；真机冒烟仍需验配对与三引擎）
@@ -85,7 +118,6 @@ dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.activity:activity-compose:1.9.3")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
-    implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
     implementation("androidx.compose.foundation:foundation")
@@ -102,6 +134,8 @@ dependencies {
     implementation("androidx.media3:media3-common:1.5.1")
     // 二维码生成（Apache-2.0，本地 Maven 缓存离线可用）：扫码填写用
     implementation("com.google.zxing:core:3.5.3")
+    // Baseline Profile 安装器：侧载安装时把库自带 profile 装进 ART，减冷启动类加载/JIT
+    implementation("androidx.profileinstaller:profileinstaller:1.3.1")
     // 内置三引擎：MPV（libmpv-android，MIT 封装 + LGPL/GPL 原生库）
     implementation("dev.jdtech.mpv:libmpv:1.0.0")
     // IJK（GSYVideoPlayer 的 IJK Java 层 Apache-2.0 + FFmpeg 原生库

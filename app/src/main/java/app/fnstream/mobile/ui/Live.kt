@@ -74,6 +74,7 @@ import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import app.fnstream.mobile.core.DecodeMode
+import app.fnstream.mobile.core.DecodePolicy
 import app.fnstream.mobile.core.DecodeSelect
 import app.fnstream.mobile.core.Diag
 import app.fnstream.mobile.core.EpgData
@@ -83,6 +84,14 @@ import app.fnstream.mobile.core.DirectSubCodec
 import app.fnstream.mobile.core.DirectSubKind
 import app.fnstream.mobile.core.IptvChannel
 import app.fnstream.mobile.core.IptvParser
+import app.fnstream.mobile.core.FnApi
+import app.fnstream.mobile.core.LiveAdFilter
+import app.fnstream.mobile.core.LiveOverlayPolicy
+import app.fnstream.mobile.core.LiveRefreshPolicy
+import app.fnstream.mobile.core.LiveSourceMerger
+import app.fnstream.mobile.core.LiveSourceMode
+import app.fnstream.mobile.core.Session
+import app.fnstream.mobile.core.ZhiboResult
 import app.fnstream.mobile.core.SessionStore
 import app.fnstream.mobile.core.VodSubProbe
 import coil.compose.AsyncImage
@@ -190,13 +199,22 @@ internal object EpgCache {
         maxEntries = 4, ttlMs = 6 * 60 * 60 * 1000L,
     )
 
+    // 订阅变更即失效（1.0.1）：代次防在途旧拉取回填已清缓存
+    @Volatile private var generation = 0
+
+    fun invalidate() {
+        generation++
+        cache.clear()
+    }
+
     suspend fun load(url: String): EpgData {
+        val gen = generation
         cache.get(url)?.let { return it }
         val text = fetchEpgText(url)
         val data = withContext(Dispatchers.Default) {
-            EpgParser.parse(text)
+            EpgParser.parse(text, url)
         }
-        cache.put(url, data)
+        if (gen == generation) cache.put(url, data)
         Diag.log(
             "epg",
             "EPG 解析完成，频道 ${data.byChannelId.size} 个",
@@ -221,6 +239,16 @@ internal object LiveChannelCache {
     private val cache = app.fnstream.mobile.core.TimedCache<
         String, List<LiveSubResult>>(maxEntries = 2, ttlMs = 8 * 60_000L)
 
+    // 订阅变更即失效（1.0.1）：增删/启停/改名/换址/扫码保存后
+    // 立即清频道+EPG 缓存，不等 TTL；代次防在途旧拉取回填。
+    @Volatile private var generation = 0
+
+    fun invalidate() {
+        generation++
+        cache.clear()
+        EpgCache.invalidate()
+    }
+
     suspend fun load(
         store: SessionStore,
         force: Boolean = false,
@@ -229,6 +257,7 @@ internal object LiveChannelCache {
             it.enabled && it.kind == DirectSubKind.LIVE
         }
         if (liveSubs.isEmpty()) return emptyList()
+        val gen = generation
         val key = liveSubs.joinToString("|") { it.id + "@" + it.url }
         if (!force) cache.get(key)?.let { return it }
         val gate = Semaphore(4)
@@ -239,7 +268,7 @@ internal object LiveChannelCache {
                         try {
                             val text = fetchSubscriptionText(sub.url)
                             val parsed = withContext(Dispatchers.Default) {
-                                IptvParser.parse(text)
+                                IptvParser.parse(text, sub.url)
                             }
                             LiveSubResult(
                                 sub, parsed,
@@ -259,22 +288,68 @@ internal object LiveChannelCache {
                 }
             }.awaitAll()
         }
-        cache.put(key, results)
+        if (gen == generation) cache.put(key, results)
         return results
     }
 }
 
+/** fpk 飞流直播缓存：进直播强制刷新不吃缓存，TTL 60 秒仅兜底设置页读取；偏好变更即失效。 */
+internal object ZhiboCache {
+    private val cache = app.fnstream.mobile.core.TimedCache<
+        String, ZhiboResult>(
+        maxEntries = 2, ttlMs = LiveRefreshPolicy.ZHIBO_CACHE_TTL_MS,
+    )
+    @Volatile private var generation = 0
+
+    fun invalidate() {
+        generation++
+        cache.clear()
+    }
+
+    suspend fun load(
+        api: FnApi,
+        session: Session,
+        force: Boolean = false,
+    ): ZhiboResult {
+        val gen = generation
+        val key = session.base + "|" + session.token.hashCode()
+        if (!force) cache.get(key)?.let { return it }
+        val result = api.zhiboChannels(session)
+        if (gen == generation) cache.put(key, result)
+        return result
+    }
+}
+
 /**
- * 合并启用的直播直接订阅频道（首页进直播直达播放用）。
- * 无订阅/全失败返回空表，由调用方去直播页添加，不造假频道。
+ * 直播频道总装（首页直达/直播页共用）：app 直接订阅 + fpk 飞流直播。
+ * fpk 单独库勾选开才拉；分类以管理台勾选为准，app 不再过滤
+ * （旧隐藏偏好忽略）；合并=同台线路合并去重，
+ * 互切=两来源不混排（fpk 在前、订阅在后，直播页分组切换）。
+ * 任一来源失败不拖另一来源；全空返回空表，不造假频道。
  */
 internal suspend fun loadMergedLiveChannels(
     store: SessionStore,
+    session: Session? = null,
+    api: FnApi? = null,
+    force: Boolean = false,
+    // 首页进直播即入口：fpk 强制刷新，管理台改勾选立即生效
+    forceFpk: Boolean = LiveRefreshPolicy.forceFpkOnEnterLive(),
 ): List<IptvChannel> {
-    val results = LiveChannelCache.load(store)
-    return DirectSubCodec.mergeLiveChannels(
-        results.map { it.sub to it.channels }
+    val prefs = store.loadZhiboPrefs()
+    val subChannels = LiveAdFilter.filter(
+        DirectSubCodec.mergeLiveChannels(
+            LiveChannelCache.load(store, force)
+                .map { it.sub to it.channels }
+        )
     )
+    if (!prefs.enabled || session == null || api == null) return subChannels
+    val fpk = runCatching { ZhiboCache.load(api, session, forceFpk) }
+        .getOrNull()?.channels.orEmpty()
+    val shownFpk = LiveAdFilter.filter(fpk)
+    return when (prefs.mode) {
+        LiveSourceMode.MERGE -> LiveSourceMerger.merge(shownFpk, subChannels)
+        LiveSourceMode.SWITCH -> shownFpk + subChannels
+    }
 }
 
 /** 一条直播订阅的拉取状态（只记名称/条数/状态，不记地址）。 */
@@ -288,6 +363,8 @@ private data class SubStatus(val name: String, val text: String)
 @Composable
 fun LiveScreen(
     store: SessionStore,
+    session: Session? = null,
+    api: FnApi? = null,
     onBack: () -> Unit,
     onPlayChannel: (List<IptvChannel>, Int) -> Unit,
     onOpenSettings: () -> Unit,
@@ -298,49 +375,148 @@ fun LiveScreen(
     var loading by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf("") }
     var group by remember { mutableStateOf("全部") }
+    // 互切模式来源切换：fpk=飞流直播 sub=我的订阅；合并模式不显示
+    var sourceTab by remember { mutableStateOf("fpk") }
+    var zhiboMode by remember { mutableStateOf(store.loadZhiboPrefs().mode) }
+    var zhiboEnabled by remember {
+        mutableStateOf(store.loadZhiboPrefs().enabled)
+    }
     var quickUrl by remember { mutableStateOf("") }
     var quickStatus by remember { mutableStateOf("") }
     val scope = rememberCoroutineScope()
-    val backFocus = remember { FocusRequester() }
-    LaunchedEffect(Unit) { runCatching { backFocus.requestFocus() } }
+    // 1.0.4 去返回按钮：遥控返回键回上一页，初始焦点落「刷新订阅」
+    val firstFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
 
-    suspend fun load(force: Boolean = false) {
+    suspend fun load(forceSub: Boolean = false, forceFpk: Boolean = false) {
         val liveSubs = subs.filter {
             it.enabled && it.kind == DirectSubKind.LIVE
         }
-        if (liveSubs.isEmpty()) {
+        val prefs = store.loadZhiboPrefs()
+        zhiboMode = prefs.mode
+        zhiboEnabled = prefs.enabled
+        if (liveSubs.isEmpty() && !prefs.enabled) {
             channels = emptyList()
             statuses = emptyList()
             return
         }
         loading = true
         error = ""
-        val results = LiveChannelCache.load(store, force)
-        channels = DirectSubCodec.mergeLiveChannels(
-            results.map { it.sub to it.channels }
+        val results = LiveChannelCache.load(store, forceSub)
+        val subChannels = LiveAdFilter.filter(
+            DirectSubCodec.mergeLiveChannels(
+                results.map { it.sub to it.channels }
+            )
         )
-        statuses = results.map { SubStatus(it.sub.name, it.status) }
+        val statusList = results.map { SubStatus(it.sub.name, it.status) }
+            .toMutableList()
+        var fpkChannels = emptyList<IptvChannel>()
+        if (prefs.enabled) {
+            if (session == null || api == null) {
+                statusList += SubStatus("飞流直播", "未连接 NAS")
+            } else {
+                try {
+                    val z = ZhiboCache.load(api, session, forceFpk)
+                    fpkChannels = LiveAdFilter.filter(z.channels)
+                    val distinct = fpkChannels.map { it.name }.distinct().size
+                    statusList += SubStatus(
+                        "飞流直播",
+                        "$distinct 台/${fpkChannels.size} 线" +
+                            if (z.probeText.isNotEmpty()) {
+                                " · ${z.probeText}"
+                            } else {
+                                ""
+                            },
+                    )
+                } catch (e: Exception) {
+                    statusList += SubStatus(
+                        "飞流直播",
+                        "拉取失败：${e.message}（NAS 需装直播恢复版 fpk 并在管理台加直播订阅）",
+                    )
+                }
+            }
+        }
+        channels = when (prefs.mode) {
+            LiveSourceMode.MERGE ->
+                LiveSourceMerger.merge(fpkChannels, subChannels)
+            LiveSourceMode.SWITCH -> fpkChannels + subChannels
+        }
+        // 互切默认落在有频道的来源
+        if (prefs.mode == LiveSourceMode.SWITCH) {
+            sourceTab = when {
+                fpkChannels.isNotEmpty() && sourceTab == "fpk" -> "fpk"
+                subChannels.isNotEmpty() && fpkChannels.isEmpty() -> "sub"
+                else -> sourceTab
+            }
+        }
+        statuses = statusList
         if (channels.isEmpty()) {
-            error = "启用的直播订阅没有可用频道，检查地址或到设置里测试拉取"
+            error = "没有可用频道：检查直播订阅地址，或在 NAS 管理台" +
+                "「直播频道」加订阅等测活完成"
         }
         Diag.log(
             "live",
-            "直播订阅 ${liveSubs.size} 条启用，合并频道 ${channels.size} 个",
+            "直播订阅 ${liveSubs.size} 条启用，飞流线 ${fpkChannels.size} 条，" +
+                "合并频道线 ${channels.size} 条 mode=${prefs.mode}",
         )
         loading = false
+        // 1.0.6 台标补齐：异步汇池订阅 EPG 的 channel icon，
+        // 只回填缺台标频道，不阻塞首屏，失败静默
+        val missing = channels.filter { it.logo.isEmpty() }
+        val epgUrls = channels.map { it.epgUrl }
+            .filter { it.isNotEmpty() }.distinct().take(4)
+        if (missing.isNotEmpty() && epgUrls.isNotEmpty()) {
+            scope.launch {
+                val datas = epgUrls.mapNotNull { url ->
+                    runCatching { EpgCache.load(url) }.getOrNull()
+                }
+                if (datas.isNotEmpty()) {
+                    var filled = 0
+                    channels = app.fnstream.mobile.core
+                        .borrowChannelLogos(channels.map { ch ->
+                            if (ch.logo.isNotEmpty()) {
+                                ch
+                            } else {
+                                val logo = datas.firstNotNullOfOrNull {
+                                    it.logoFor(
+                                        ch.tvgId, ch.tvgName, ch.name,
+                                    ).ifEmpty { null }
+                                }.orEmpty()
+                                if (logo.isNotEmpty()) filled++
+                                ch.copy(logo = logo)
+                            }
+                        })
+                    Diag.log("live", "EPG 台标回填 $filled 个频道")
+                }
+            }
+        }
     }
 
-    LaunchedEffect(subs) { load() }
-
-    val groups = remember(channels) {
-        listOf("全部") + channels.map { it.group }.distinct()
+    // 进直播页强制刷新 fpk 分类/频道：管理台改勾选立即生效，不吃缓存
+    LaunchedEffect(subs) {
+        load(forceFpk = LiveRefreshPolicy.forceFpkOnEnterLive())
     }
-    val shown = if (group == "全部") channels else channels.filter { it.group == group }
+
+    val sourceChannels = if (zhiboMode == LiveSourceMode.SWITCH &&
+        zhiboEnabled
+    ) {
+        channels.filter {
+            if (sourceTab == "fpk") it.source == "fpk" else it.source != "fpk"
+        }
+    } else {
+        channels
+    }
+    val groups = remember(sourceChannels) {
+        listOf("全部") + sourceChannels.map { it.group }.distinct()
+    }
+    val shown = if (group == "全部" || group !in groups) {
+        sourceChannels
+    } else {
+        sourceChannels.filter { it.group == group }
+    }
 
     Column(Modifier.fillMaxSize().padding(horizontal = 28.dp, vertical = 10.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            TvButton("返回", onClick = onBack, focusRequester = backFocus)
-            Spacer(Modifier.width(14.dp))
             Text(
                 "直播", color = TextMain,
                 style = MaterialTheme.typography.titleLarge,
@@ -356,8 +532,8 @@ fun LiveScreen(
             )
             Spacer(Modifier.weight(1f))
             TvButton("刷新订阅", onClick = {
-                scope.launch { load(force = true) }
-            })
+                scope.launch { load(forceSub = true, forceFpk = true) }
+            }, focusRequester = firstFocus)
             Spacer(Modifier.width(10.dp))
             TvButton("直接订阅设置", onClick = onOpenSettings)
         }
@@ -371,22 +547,41 @@ fun LiveScreen(
                 overflow = TextOverflow.Ellipsis,
             )
         }
+        if (zhiboMode == LiveSourceMode.SWITCH && zhiboEnabled &&
+            channels.isNotEmpty()
+        ) {
+            Spacer(Modifier.height(8.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TvChip(
+                    "飞流直播",
+                    selected = sourceTab == "fpk",
+                    onClick = { sourceTab = "fpk"; group = "全部" },
+                )
+                TvChip(
+                    "我的订阅",
+                    selected = sourceTab == "sub",
+                    onClick = { sourceTab = "sub"; group = "全部" },
+                )
+                Text(
+                    "互切模式：上下换台只在当前来源内",
+                    color = TextSub,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
         Spacer(Modifier.height(8.dp))
         when {
-            loading && channels.isEmpty() -> LoadingBox("正在拉取直播订阅…")
+            loading && channels.isEmpty() -> LoadingBox("正在拉取直播频道…")
             channels.isEmpty() -> Column(
                 Modifier.fillMaxWidth().glass(20.dp).padding(24.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
                 Text(
-                    if (subs.none { it.kind == DirectSubKind.LIVE }) {
-                        "还没有直播订阅。服务端直播模块已切除，直播走直接订阅：" +
-                            "在设置「直接订阅」里填 m3u/txt 订阅地址" +
-                            "（如 fnIPTV 的输出订阅地址），或在下面快速添加。"
-                    } else {
-                        "直播订阅已全部停用或拉取失败。" +
-                            "到设置「直接订阅」里启用/测试，或在下面快速添加新订阅。"
-                    },
+                    "还没有可用直播频道。两条路任选：" +
+                        "① NAS 管理台「直播频道」加订阅、测活后，设置里勾选" +
+                        "「飞流直播单独库」直接对接；② 在设置「直接订阅」填" +
+                        " m3u/txt 地址（如 fnIPTV 输出），或在下面快速添加。" +
+                        "两者可合并（同台线路合并）或互切（分组切换）。",
                     color = TextMain,
                     style = MaterialTheme.typography.bodyLarge,
                 )
@@ -420,6 +615,7 @@ fun LiveScreen(
                                 kind = DirectSubKind.LIVE,
                             )
                             store.saveDirectSubs(next)
+                            LiveChannelCache.invalidate()
                             subs = next
                             quickUrl = ""
                             quickStatus = "已保存，正在拉取…"
@@ -513,6 +709,7 @@ fun LiveChannelRow(
     number: Int,
     name: String,
     current: Boolean,
+    logo: String = "",
     focusRequester: FocusRequester? = null,
     onClick: () -> Unit,
 ) {
@@ -547,6 +744,11 @@ fun LiveChannelRow(
             style = MaterialTheme.typography.bodyLarge,
             modifier = Modifier.width(56.dp),
         )
+        ChannelLogo(
+            name, logo,
+            Modifier.width(64.dp).height(36.dp),
+        )
+        Spacer(Modifier.width(12.dp))
         Text(
             (if (current) "▶ " else "") + name,
             color = when {
@@ -605,6 +807,52 @@ private object LivePlayerMemory {
     var lastChannelKey: String = ""
 }
 
+/**
+ * 台标组件（1.0.8 修重叠）：台标图独立位居中显示，加载成功后
+ * 不再显示字标（透明底台标也不与字标叠）；无图/死链才字标兜底，
+ * 加载中字标占位、图到即换，不空白不重叠。
+ */
+@Composable
+fun ChannelLogo(
+    name: String,
+    logo: String,
+    modifier: Modifier = Modifier,
+) {
+    var failed by remember(logo) { mutableStateOf(false) }
+    var loaded by remember(logo) { mutableStateOf(false) }
+    Box(
+        modifier.clip(RoundedCornerShape(8.dp))
+            .background(Color(0x661C1C22)),
+        contentAlignment = Alignment.Center,
+    ) {
+        if (logo.isEmpty() || failed || !loaded) {
+            Text(
+                app.fnstream.mobile.core.ChannelNameNormalizer.wordmark(name),
+                color = TextSub,
+                style = MaterialTheme.typography.titleMedium,
+                maxLines = 1,
+            )
+        }
+        if (logo.isNotEmpty() && !failed) {
+            AsyncImage(
+                model = logo,
+                contentDescription = name,
+                contentScale = ContentScale.Fit,
+                onState = { state ->
+                    when (state) {
+                        is coil.compose.AsyncImagePainter.State.Success ->
+                            loaded = true
+                        is coil.compose.AsyncImagePainter.State.Error ->
+                            failed = true
+                        else -> Unit
+                    }
+                },
+                modifier = Modifier.fillMaxSize().padding(6.dp),
+            )
+        }
+    }
+}
+
 @Composable
 private fun ChannelCard(channel: IptvChannel, onClick: () -> Unit) {
     var focused by remember { mutableStateOf(false) }
@@ -624,29 +872,10 @@ private fun ChannelCard(channel: IptvChannel, onClick: () -> Unit) {
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(8.dp),
     ) {
-        Box(
-            Modifier.fillMaxWidth().aspectRatio(16f / 9f)
-                .clip(RoundedCornerShape(10.dp))
-                .background(Color(0x661C1C22)),
-            contentAlignment = Alignment.Center,
-        ) {
-            if (channel.logo.isNotEmpty()) {
-                // 台标 AsyncImage 始终挂载（同海报链根因修复，不条件挂载）
-                AsyncImage(
-                    model = channel.logo,
-                    contentDescription = channel.name,
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize().padding(8.dp),
-                )
-            } else {
-                Text(
-                    channel.name.take(6),
-                    color = TextSub,
-                    style = MaterialTheme.typography.titleMedium,
-                    maxLines = 1,
-                )
-            }
-        }
+        ChannelLogo(
+            channel.name, channel.logo,
+            Modifier.fillMaxWidth().aspectRatio(16f / 9f),
+        )
         Text(
             channel.name,
             color = if (focused) Accent else TextMain,
@@ -655,11 +884,21 @@ private fun ChannelCard(channel: IptvChannel, onClick: () -> Unit) {
             overflow = TextOverflow.Ellipsis,
         )
         Text(
-            channel.group,
+            channel.group +
+                if (channel.source == "fpk") " · 飞流" else "",
             color = TextSub,
             style = MaterialTheme.typography.bodySmall,
             maxLines = 1,
         )
+        if (channel.epgNow.isNotEmpty()) {
+            Text(
+                channel.epgNow,
+                color = TextSub,
+                style = MaterialTheme.typography.bodySmall,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
     }
 }
 
@@ -692,7 +931,13 @@ fun LivePlayerScreen(
     var error by remember { mutableStateOf("") }
     var buffering by remember { mutableStateOf(true) }
     var isPlaying by remember { mutableStateOf(false) }
-    var controlsVisible by remember { mutableStateOf(true) }
+    // 1.0.4：进直播默认无菜单无地址列表，菜单键/OK 调用才出
+    var controlsVisible by remember { mutableStateOf(false) }
+    var controlsFocused by remember { mutableStateOf(false) }
+    var controlsInteraction by remember { mutableIntStateOf(0) }
+    // 地址列表打开期间延后的自动切换（失败原因/硬解降级），关列表再执行
+    var pendingAutoFailure by remember { mutableStateOf("") }
+    var pendingDecodeDegrade by remember { mutableStateOf(false) }
     var showChannelMenu by remember { mutableStateOf(false) }
     // 数字键直达/频道浮层（优化6）
     var digitBuffer by remember { mutableStateOf("") }
@@ -704,10 +949,123 @@ fun LivePlayerScreen(
     var decodeMode by remember { mutableStateOf(DecodePrefs.load(context)) }
     // 内置三引擎 EXO/IJK/MPV（设置与直播菜单共用同一偏好）
     var playEngine by remember { mutableStateOf(EnginePrefs.load(context)) }
+    // 1.0.2 引擎回退（同点播）：手动切换出画面才保存偏好，
+    // 失败自动切回上一个可播引擎，再不行逐个试其它引擎。
+    var lastPlayableEngine by remember { mutableStateOf<PlayEngine?>(null) }
+    var triedEngines by remember { mutableStateOf<Set<PlayEngine>>(emptySet()) }
+    var manualEngineSwitch by remember { mutableStateOf(false) }
+    // 1.0.9 卡死看门狗：已试线路/进度停滞/缓冲起始/失败冷却
+    var triedLines by remember { mutableStateOf<Set<Int>>(emptySet()) }
+    var lastProgressAt by remember { mutableStateOf(0L) }
+    var lastPositionSec by remember { mutableStateOf(-1.0) }
+    var bufferingSince by remember { mutableStateOf(0L) }
+    var lastFailureAt by remember { mutableStateOf(0L) }
+    fun markEnginePlayable() {
+        PlaybackPrefs.saveDecodePathRecords(
+            context,
+            DecodePolicy.recordSuccess(
+                PlaybackPrefs.decodePathRecords(context),
+                DecodePolicy.pathKey(
+                    playEngine.label, "", 0, 0,
+                    DecodePolicy.isHard(decodeMode),
+                ),
+            ),
+        )
+        lastPlayableEngine = playEngine
+        manualEngineSwitch = false
+        EnginePrefs.save(context, playEngine)
+    }
+    // 测量基线：直播 TTFF（换台/切线/切引擎每次 playAt 起算）
+    var ttffStartedAt by remember { mutableStateOf(0L) }
+    var hasFirstFrame by remember { mutableStateOf(false) }
+    fun recordTtffOnce() {
+        if (!hasFirstFrame && ttffStartedAt > 0) {
+            app.fnstream.mobile.core.Perf.recordTtff(
+                "直播", playEngine.label,
+                System.currentTimeMillis() - ttffStartedAt,
+            )
+        }
+        hasFirstFrame = true
+    }
+    fun switchEngineFallback(reason: String): Boolean {
+        val fallback = EngineFallback.next(
+            playEngine, triedEngines, lastPlayableEngine,
+        ) ?: return false
+        triedEngines = triedEngines + playEngine
+        if (DecodePolicy.isExcluded(
+                PlaybackPrefs.decodePathRecords(context),
+                DecodePolicy.pathKey(
+                    fallback.label, "", 0, 0,
+                    DecodePolicy.isHard(decodeMode),
+                ),
+                System.currentTimeMillis(),
+            )
+        ) {
+            Diag.log("live", "解码路径学习排除 ${fallback.label}，跳过")
+            triedEngines = triedEngines + fallback
+            return switchEngineFallback(reason)
+        }
+        reconnectHint = "$reason，自动切换引擎 ${fallback.label}…"
+        Diag.log("live", "$reason 自动切换引擎 ${fallback.label}")
+        manualEngineSwitch = false
+        playEngine = fallback
+        return true
+    }
     val nativeController = remember { NativeController() }
     var nativeNonce by remember { mutableIntStateOf(0) }
     var decodeDegraded by remember { mutableStateOf(false) }
+    // 1.0.12 解码借鉴：翻转一次/隧道/重缓冲/lag 纠偏状态
+    var flipUsed by remember { mutableStateOf(false) }
+    var tunnelOn by remember {
+        mutableStateOf(
+            DecodePolicy.tunnelEnabled(
+                PlaybackPrefs.tunnel(context),
+                PlaybackPrefs.tunnelBlacklisted(context),
+            )
+        )
+    }
+    var rebufferCount by remember { mutableIntStateOf(0) }
+    var lagSeekAttempts by remember { mutableIntStateOf(0) }
+    var lagRebuildAttempts by remember { mutableIntStateOf(0) }
+    var lagLastActionAt by remember { mutableStateOf(0L) }
+    var lagPrevSec by remember { mutableStateOf(-1.0) }
+    var lagPrevAt by remember { mutableStateOf(0L) }
     var decoderName by remember { mutableStateOf("") }
+    fun decodePathKey(engine: PlayEngine = playEngine): String =
+        DecodePolicy.pathKey(
+            engine.label, decoderName,
+            if (engine == PlayEngine.EXO) 0 else nativeController.videoWidth,
+            if (engine == PlayEngine.EXO) 0 else nativeController.videoHeight,
+            DecodePolicy.isHard(decodeMode),
+        )
+    fun recordDecodeFailure() {
+        PlaybackPrefs.saveDecodePathRecords(
+            context,
+            DecodePolicy.recordFailure(
+                PlaybackPrefs.decodePathRecords(context),
+                decodePathKey(), System.currentTimeMillis(),
+            ),
+        )
+    }
+    fun tryFlipDecode(raw: String): Boolean {
+        val stage = DecodePolicy.classify(raw)
+        if (!DecodePolicy.shouldFlip(stage, flipUsed)) return false
+        if (LiveOverlayPolicy.shouldDeferAutoSwitch(showChannelMenu)) {
+            if (pendingAutoFailure.isEmpty()) {
+                pendingDecodeDegrade = true
+                reconnectHint = "地址列表打开中，自动切换已延后"
+            }
+            return true
+        }
+        flipUsed = true
+        decodeDegraded = true
+        decodeMode = DecodePolicy.toggleHardSoft(decodeMode)
+        reconnectHint = "[${stage.label}阶段] 解码失败，硬软翻转重试" +
+            "（${decodeMode.label}）…"
+        Diag.log("live", "错误翻转硬软 -> ${decodeMode.label}")
+        if (playEngine != PlayEngine.EXO) nativeNonce++
+        return true
+    }
     var showInfo by remember { mutableStateOf(false) }
     var started by remember { mutableStateOf(false) }
     // 底部菜单状态：比例/反转/跨类/源语种/提示/音轨视轨/进度
@@ -730,20 +1088,78 @@ fun LivePlayerScreen(
     var consecutiveFailures by remember { mutableIntStateOf(0) }
     var autoAdvanceAttempt by remember { mutableIntStateOf(0) }
     val channel = channels.getOrNull(index)
-    val player = remember(decodeMode) {
-        ExoPlayer.Builder(context, decodeRenderersFactory(context, decodeMode))
+    // 当前线路 UA/Referer（fpk 随线下发）：拦截器现读，切线即生效
+    val lineHeaders = remember {
+        java.util.concurrent.atomic.AtomicReference<Pair<String, String>>(
+            "" to "",
+        )
+    }
+    val player = remember(decodeMode, tunnelOn) {
+        val http = OkHttpClient.Builder()
+            // 1.0.9 加密/4K 分片与密钥请求限时，超时抛错走切引擎/切线，
+            // 不无限等分片冻结画面（参考 easytv/mytv 限时思路自研）
+            .connectTimeout(5, TimeUnit.SECONDS)
+            .readTimeout(10, TimeUnit.SECONDS)
+            .writeTimeout(10, TimeUnit.SECONDS)
+            .addInterceptor { chain ->
+                val (ua, referer) = lineHeaders.get()
+                val builder = chain.request().newBuilder()
+                if (ua.isNotEmpty()) builder.header("User-Agent", ua)
+                if (referer.isNotEmpty()) builder.header("Referer", referer)
+                chain.proceed(builder.build())
+            }
             .build()
+        val dataSourceFactory =
+            androidx.media3.datasource.okhttp.OkHttpDataSource.Factory(http)
+                .setUserAgent(PlaybackPrefs.userAgent(context))
+        ExoPlayer.Builder(context, decodeRenderersFactory(context, decodeMode))
+            .applyTv4kDefaults(live = true, lastRebufferCount = PlaybackPrefs.lastRebufferCount(context))
+            .setTrackSelector(tunnelingTrackSelector(context, tunnelOn))
+            .setMediaSourceFactory(
+                androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
+                    dataSourceFactory,
+                ),
+            )
+            .build().apply { applyDecodeCap(context, decodeMode) }
     }
     val playFocus = remember { FocusRequester() }
     val rootFocus = remember { FocusRequester() }
+    val errorFocus = remember { FocusRequester() }
+    LaunchedEffect(error) {
+        if (error.isNotEmpty() && !showChannelMenu) {
+            runCatching { errorFocus.requestFocus() }
+        }
+    }
 
-    fun playAt(i: Int, isReconnect: Boolean = false) {
+    var reconnectJob by remember {
+        mutableStateOf<kotlinx.coroutines.Job?>(null)
+    }
+    var lastSwitchAt by remember { mutableStateOf(0L) }
+    fun playAt(i: Int, isReconnect: Boolean = false, showBanner: Boolean = true) {
         if (channels.isEmpty()) return
         if (!isReconnect) {
+            // 1.0.6 修手动切线后被旧重连定时器拽回/连按叠重建
+            reconnectJob?.cancel()
+            reconnectJob = null
+            // 用户手动选台/切线优先：作废延后的自动切换
+            pendingAutoFailure = ""
+            pendingDecodeDegrade = false
+            triedEngines = emptySet()
+            triedLines = emptySet()
+            manualEngineSwitch = false
             reconnectAttempt = 0
             reconnectHint = ""
             consecutiveFailures = 0
             autoAdvanceAttempt = 0
+            flipUsed = false
+            decodeDegraded = false
+            lagSeekAttempts = 0
+            lagRebuildAttempts = 0
+            lagPrevSec = -1.0
+            if (rebufferCount > 0) {
+                PlaybackPrefs.saveLastRebufferCount(context, rebufferCount)
+            }
+            rebufferCount = 0
         }
         index = ((i % channels.size) + channels.size) % channels.size
         val ch = channels[index]
@@ -754,6 +1170,13 @@ fun LivePlayerScreen(
         store?.saveLastLive(ch.name, sameName.indexOf(index).coerceAtLeast(0))
         error = ""
         buffering = true
+        lineHeaders.set(ch.ua to ch.referer)
+        ttffStartedAt = System.currentTimeMillis()
+        hasFirstFrame = false
+        lastProgressAt = ttffStartedAt
+        lastPositionSec = -1.0
+        bufferingSince = ttffStartedAt
+        triedLines = triedLines + index
         if (playEngine == PlayEngine.EXO) {
             val builder = ExoMediaItem.Builder().setUri(ch.url)
             if (ch.url.contains(".m3u8", true)) {
@@ -766,10 +1189,13 @@ fun LivePlayerScreen(
             player.pause()
             nativeNonce++
         }
-        channelBanner = true
+        channelBanner = showBanner
     }
     /** 上下换台：跨类开=全部频道轮换，关=只在本分组内轮换。 */
     fun stepChannel(delta: Int) {
+        val now = System.currentTimeMillis()
+        if (now - lastSwitchAt < 250) return
+        lastSwitchAt = now
         if (crossCategory) {
             playAt(index + delta)
             return
@@ -790,6 +1216,9 @@ fun LivePlayerScreen(
 
     /** 左右切线路/换源：同名频道多线路轮换，显示序号/总数。 */
     fun switchSource(delta: Int = 1) {
+        val now = System.currentTimeMillis()
+        if (now - lastSwitchAt < 250) return
+        lastSwitchAt = now
         val name = channels.getOrNull(index)?.name ?: return
         val same = channels.indices.filter { channels[it].name == name }
         if (same.size <= 1) {
@@ -827,17 +1256,77 @@ fun LivePlayerScreen(
      * 上限 min(10, 频道数-1) 防无限循环，浮层明示次数；成功清零。
      */
     val reconnectScope = rememberCoroutineScope()
-    fun handleFailure(reason: String) {
+    fun handleFailure(reasonRaw: String) {
         if (error.isNotEmpty()) return
+        val reason = if (reasonRaw.startsWith("[")) reasonRaw
+            else DecodePolicy.stagedReason(reasonRaw)
+        recordDecodeFailure()
+        val nowMs = System.currentTimeMillis()
+        if (nowMs - lastFailureAt < 3_000) return
+        lastFailureAt = nowMs
+        // OK 地址列表优先于自动切换：列表打开期间失败只登记延后，
+        // 不换台/切线/换引擎抢焦点关列表，关列表后再处理。
+        if (LiveOverlayPolicy.shouldDeferAutoSwitch(showChannelMenu)) {
+            if (pendingAutoFailure.isEmpty() && !pendingDecodeDegrade) {
+                pendingAutoFailure = reason
+                reconnectHint = "地址列表打开中，自动切换已延后"
+                Diag.log("live", "地址列表打开中，自动切换延后：$reason")
+            }
+            return
+        }
+        if (!hasFirstFrame) {
+            app.fnstream.mobile.core.Perf
+                .recordTtffFailure("直播", playEngine.label)
+        }
+        // 1.0.9 恢复顺序（参考 webhtv/easytv/mytv 思路）：先切引擎，
+        // 再切同台未试线路，最后才自动换台；切前停 EXO 释放解码器。
+        val sameNameIdx = channels.indices.filter {
+            channels[it].name == channels.getOrNull(index)?.name
+        }
+        val untried = sameNameIdx.filter { it !in triedLines }
+        val enginesLeft = EngineFallback.next(
+            playEngine, triedEngines, lastPlayableEngine,
+        ) != null
+        when (app.fnstream.mobile.core.LiveStallPolicy.recovery(
+            enginesLeft, untried.size, true,
+        )) {
+            app.fnstream.mobile.core.LiveStallPolicy.Recovery.SWITCH_ENGINE -> {
+                if (playEngine == PlayEngine.EXO) {
+                    runCatching { player.stop() }
+                }
+                if (switchEngineFallback(reason)) return
+            }
+            app.fnstream.mobile.core.LiveStallPolicy.Recovery.SWITCH_LINE -> {
+                reconnectHint = "$reason，自动切换同台线路…"
+                Diag.log("live", "卡死自动切同台线路")
+                if (playEngine == PlayEngine.EXO) {
+                    runCatching { player.stop() }
+                }
+                val target = untried.first()
+                val fromIndex = index
+                reconnectJob = reconnectScope.launch {
+                    delay(500)
+                    if (error.isEmpty() && index == fromIndex) {
+                        triedEngines = emptySet()
+                        playAt(target, isReconnect = true)
+                    }
+                }
+                return
+            }
+            else -> Unit
+        }
         consecutiveFailures++
         val cap = minOf(10, (channels.size - 1).coerceAtLeast(0))
         when {
             consecutiveFailures <= 1 -> {
                 reconnectHint = "$reason，正在重连本台…"
                 Diag.log("live", "直播失败重连本台")
-                reconnectScope.launch {
+                val atIndex = index
+                reconnectJob = reconnectScope.launch {
                     delay(1500)
-                    if (error.isEmpty()) playAt(index, isReconnect = true)
+                    if (error.isEmpty() && index == atIndex) {
+                        playAt(atIndex, isReconnect = true)
+                    }
                 }
             }
             autoAdvanceAttempt < cap -> {
@@ -850,9 +1339,10 @@ fun LivePlayerScreen(
                     "直播失败自动换台 attempt=$autoAdvanceAttempt/$cap",
                 )
                 val next = index + 1
-                reconnectScope.launch {
+                val fromIndex = index
+                reconnectJob = reconnectScope.launch {
                     delay(800)
-                    if (error.isEmpty()) {
+                    if (error.isEmpty() && index == fromIndex) {
                         playAt(next, isReconnect = true)
                     }
                 }
@@ -864,10 +1354,38 @@ fun LivePlayerScreen(
             }
         }
     }
-    // 长时间缓冲（15 秒）视为失败，走重连/自动换台
+    /**
+     * 关闭地址列表：焦点回根节点/菜单，并执行列表打开期间延后的
+     * 自动切换（用户已手动选台时延后项已被 playAt 清掉，不执行）。
+     */
+    fun closeChannelMenu() {
+        showChannelMenu = false
+        if (controlsVisible) {
+            runCatching { playFocus.requestFocus() }
+        } else {
+            runCatching { rootFocus.requestFocus() }
+        }
+        val pending = pendingAutoFailure
+        val degrade = pendingDecodeDegrade
+        pendingAutoFailure = ""
+        pendingDecodeDegrade = false
+        when {
+            degrade -> {
+                flipUsed = true
+                decodeDegraded = true
+                decodeMode = DecodePolicy.toggleHardSoft(decodeMode)
+                reconnectHint = "解码失败，硬软翻转重试（${decodeMode.label}）…"
+                Diag.log("live", "关列表后执行延后的硬软翻转")
+                if (playEngine != PlayEngine.EXO) nativeNonce++
+            }
+            pending.isNotEmpty() -> handleFailure(pending)
+        }
+    }
+
+    // 长时间缓冲视为失败（看门狗主判定在进度轮询，此为兜底）
     LaunchedEffect(buffering, index) {
         if (buffering && error.isEmpty()) {
-            delay(15_000)
+            delay(12_000)
             if (buffering && error.isEmpty()) {
                 handleFailure("长时间缓冲")
             }
@@ -888,12 +1406,21 @@ fun LivePlayerScreen(
             }
 
             override fun onPlaybackStateChanged(state: Int) {
+                if (state == Player.STATE_BUFFERING && hasFirstFrame) {
+                    rebufferCount++
+                    PlaybackPrefs.saveLastRebufferCount(context, rebufferCount)
+                }
                 buffering = state == Player.STATE_BUFFERING
                 if (state == Player.STATE_READY) {
+                    recordTtffOnce()
+                    markEnginePlayable()
                     reconnectAttempt = 0
                     reconnectHint = ""
                     consecutiveFailures = 0
                     autoAdvanceAttempt = 0
+                    // 已恢复播放：列表打开期间延后的自动切换作废
+                    pendingAutoFailure = ""
+                    pendingDecodeDegrade = false
                 }
                 if (state == Player.STATE_ENDED) {
                     handleFailure("直播流结束")
@@ -903,15 +1430,7 @@ fun LivePlayerScreen(
             override fun onPlayerError(e: PlaybackException) {
                 buffering = false
                 Diag.log("live", "直播播放失败 ${e.errorCodeName}")
-                if (decodeMode == DecodeMode.HARDWARE_FIRST &&
-                    !decodeDegraded
-                ) {
-                    // 硬解失败自动降级软解（不改设置里的模式）
-                    decodeDegraded = true
-                    reconnectHint = "硬解失败，自动降级软解…"
-                    Diag.log("live", "硬解失败，降级软解重播")
-                    decodeMode = DecodeMode.SOFTWARE
-                } else {
+                if (!tryFlipDecode(e.errorCodeName + " " + (e.message ?: ""))) {
                     handleFailure("播放失败（${e.errorCodeName}）")
                 }
             }
@@ -947,11 +1466,113 @@ fun LivePlayerScreen(
                 positionSec = nativeController.positionSec
                 durationSec = nativeController.durationSec
             }
+            // 1.0.9 卡死看门狗：进度前进即刷新，停滞/无首帧/久缓冲
+            // 判定卡死走切引擎→切线→换台，不等解码器冻结 UI。
+            val nowMs = System.currentTimeMillis()
+            // 1.0.12 lag 纠偏：跳边缘一次→重建会话，上限+冷却
+            if (playEngine == PlayEngine.EXO &&
+                player.currentLiveOffset !=
+                androidx.media3.common.C.TIME_UNSET
+            ) {
+                val lagSec = player.currentLiveOffset / 1000.0
+                val growth = if (lagPrevSec >= 0 && nowMs > lagPrevAt) {
+                    (lagSec - lagPrevSec) * 1000.0 / (nowMs - lagPrevAt)
+                } else 0.0
+                lagPrevSec = lagSec
+                lagPrevAt = nowMs
+                when (DecodePolicy.lagAction(
+                    lagSec, growth, lagSeekAttempts, lagRebuildAttempts,
+                    if (lagLastActionAt == 0L) Long.MAX_VALUE
+                    else nowMs - lagLastActionAt,
+                )) {
+                    DecodePolicy.LagAction.SEEK_EDGE -> {
+                        lagSeekAttempts++
+                        lagLastActionAt = nowMs
+                        Diag.log("live", "lag 纠偏跳直播边缘 lag=${lagSec}s")
+                        runCatching { player.seekToDefaultPosition() }
+                    }
+                    DecodePolicy.LagAction.REBUILD -> {
+                        lagRebuildAttempts++
+                        lagLastActionAt = nowMs
+                        Diag.log("live", "lag 纠偏重建会话 lag=${lagSec}s")
+                        playAt(index, isReconnect = true)
+                    }
+                    DecodePolicy.LagAction.NONE -> Unit
+                }
+                // 帧率仅无缝匹配
+                DecodePolicy.seamlessFrameRate(
+                    player.videoFormat?.frameRate ?: 0f,
+                    PlaybackPrefs.frameRateSeamless(context),
+                )?.let { fps ->
+                    runCatching {
+                        val view = player.javaClass
+                            .getMethod("getVideoSurfaceView")
+                            .invoke(player) as? android.view.SurfaceView
+                        view?.holder?.surface?.setFrameRate(
+                            fps,
+                            android.view.Surface
+                                .FRAME_RATE_COMPATIBILITY_FIXED_SOURCE,
+                            android.view.Surface
+                                .CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS,
+                        )
+                    }
+                }
+                // 隧道黑屏：位置走但无画面尺寸，关隧道拉黑重试
+                if (DecodePolicy.tunnelBlackScreen(
+                        tunnelOn, isPlaying, positionSec,
+                        player.videoSize.width,
+                        nowMs - ttffStartedAt,
+                    )
+                ) {
+                    Diag.log("live", "隧道黑屏判定，关隧道重试")
+                    PlaybackPrefs.saveTunnelBlacklisted(context, true)
+                    tunnelOn = false
+                    reconnectHint = "隧道黑屏，已关隧道重试…"
+                }
+            }
+            if (positionSec > lastPositionSec + 0.2) {
+                lastPositionSec = positionSec
+                lastProgressAt = nowMs
+                if (!hasFirstFrame && positionSec > 0) {
+                    hasFirstFrame = true
+                    recordTtffOnce()
+                    markEnginePlayable()
+                }
+            }
+            if (buffering) {
+                if (bufferingSince <= 0) bufferingSince = nowMs
+            } else {
+                bufferingSince = 0L
+            }
+            if (error.isEmpty() && !showChannelMenu) {
+                val verdict = app.fnstream.mobile.core.LiveStallPolicy
+                    .verdict(
+                        nowMs, ttffStartedAt, hasFirstFrame, buffering,
+                        bufferingSince, lastProgressAt,
+                        pausedByUser = !isPlaying && hasFirstFrame &&
+                            !buffering && controlsVisible,
+                    )
+                if (verdict != app.fnstream.mobile.core.LiveStallPolicy
+                        .Verdict.OK
+                ) {
+                    Diag.log("live", "看门狗判定卡死 $verdict")
+                    handleFailure(
+                        when (verdict) {
+                            app.fnstream.mobile.core.LiveStallPolicy
+                                .Verdict.NO_FIRST_FRAME -> "无首帧超时"
+                            app.fnstream.mobile.core.LiveStallPolicy
+                                .Verdict.BUFFERING -> "长时间缓冲"
+                            else -> "画面停滞"
+                        },
+                    )
+                }
+            }
         }
     }
     // 播放器重建（解码降级/硬解开关）后自动重播当前频道
     LaunchedEffect(player) {
-        playAt(index, isReconnect = started)
+        // 首进直播只播画面：无菜单、无地址列表、无频道浮层
+        playAt(index, isReconnect = started, showBanner = started)
         started = true
     }
     // 引擎切换后用新引擎重播当前频道（首进不重复触发）
@@ -963,15 +1584,35 @@ fun LivePlayerScreen(
         }
         engineStarted = true
     }
-    LaunchedEffect(controlsVisible, isPlaying, showChannelMenu, showEpg) {
+    // 焦点落点：菜单开落播放按钮，菜单/列表都关落根节点（方向键换台切线）
+    LaunchedEffect(controlsVisible, showChannelMenu, showEpg) {
         if (showChannelMenu || showEpg) return@LaunchedEffect
         if (controlsVisible) {
             runCatching { playFocus.requestFocus() }
-            if (isPlaying) {
-                delay(8000)
-                controlsVisible = false
-            }
         } else {
+            runCatching { rootFocus.requestFocus() }
+        }
+    }
+    // 菜单自动隐藏：有浮层不隐藏，菜单内有按键就重新计时，
+    // 旧计时不误杀刚打开的菜单/列表（LiveOverlayPolicy）。
+    LaunchedEffect(
+        controlsVisible, isPlaying, showChannelMenu, showEpg,
+        trackFilter, controlsInteraction,
+    ) {
+        if (!controlsVisible || !isPlaying) return@LaunchedEffect
+        val generation = controlsInteraction
+        delay(8000)
+        if (LiveOverlayPolicy.shouldAutoHideControls(
+                controlsVisible = controlsVisible,
+                channelMenuOpen = showChannelMenu,
+                epgOpen = showEpg,
+                trackOpen = trackFilter != 0,
+                isPlaying = isPlaying,
+                scheduledGeneration = generation,
+                currentGeneration = controlsInteraction,
+            )
+        ) {
+            controlsVisible = false
             runCatching { rootFocus.requestFocus() }
         }
     }
@@ -1003,16 +1644,14 @@ fun LivePlayerScreen(
     // 返回分层关闭：浮层/节目单/信息/底部菜单先关，焦点恢复；再返回退出
     BackHandler {
         when {
-            showChannelMenu -> {
-                showChannelMenu = false
-                runCatching { playFocus.requestFocus() }
-            }
+            showChannelMenu -> closeChannelMenu()
             showEpg -> {
                 showEpg = false
                 runCatching { rootFocus.requestFocus() }
             }
             trackFilter != 0 -> trackFilter = 0
             showInfo -> showInfo = false
+            error.isNotEmpty() -> onBack()
             controlsVisible -> {
                 controlsVisible = false
                 runCatching { rootFocus.requestFocus() }
@@ -1040,18 +1679,25 @@ fun LivePlayerScreen(
                 }
                 // 遥控分工：菜单键=底部菜单，OK=直播地址列表，GUIDE=节目单，
                 // 上下=换台，左右=切线路；浮层/菜单开时方向键归浮层。
+                if (controlsVisible) controlsInteraction++
                 val overlayOpen = showChannelMenu || showEpg ||
                     trackFilter != 0
                 when (event.key.nativeKeyCode) {
                     // 菜单键（含部分盒子映射 BUTTON_MODE）
                     KeyEvent.KEYCODE_MENU,
                     KeyEvent.KEYCODE_BUTTON_MODE -> {
-                        if (overlayOpen) {
-                            showChannelMenu = false
-                            showEpg = false
-                            trackFilter = 0
+                        when {
+                            showChannelMenu -> {
+                                closeChannelMenu()
+                                controlsVisible = true
+                            }
+                            overlayOpen -> {
+                                showEpg = false
+                                trackFilter = 0
+                                controlsVisible = !controlsVisible
+                            }
+                            else -> controlsVisible = !controlsVisible
                         }
-                        controlsVisible = !controlsVisible
                         if (!controlsVisible) {
                             runCatching { rootFocus.requestFocus() }
                         }
@@ -1063,6 +1709,7 @@ fun LivePlayerScreen(
                     // 节目单键（GUIDE）与 OK 同路
                     KeyEvent.KEYCODE_GUIDE -> {
                         showEpg = !showEpg
+                        if (showEpg) controlsVisible = false
                         if (!showEpg) {
                             runCatching { rootFocus.requestFocus() }
                         }
@@ -1091,17 +1738,28 @@ fun LivePlayerScreen(
                     }
                     KeyEvent.KEYCODE_DPAD_CENTER, KeyEvent.KEYCODE_ENTER,
                     KeyEvent.KEYCODE_NUMPAD_ENTER -> {
-                        when {
-                            showEpg -> {
+                        when (
+                            LiveOverlayPolicy.okAction(
+                                channelMenuOpen = showChannelMenu,
+                                epgOpen = showEpg,
+                                trackOpen = trackFilter != 0,
+                                controlsVisible = controlsVisible,
+                                controlsFocused = controlsFocused,
+                            )
+                        ) {
+                            LiveOverlayPolicy.OkAction.CLOSE_EPG -> {
                                 showEpg = false
                                 runCatching { rootFocus.requestFocus() }
                                 true
                             }
-                            overlayOpen -> false
-                            controlsVisible -> false // 菜单按钮激活
-                            else -> {
-                                // 单击 OK 调出直播地址列表（左分类右频道）
+                            // 列表/轨道行、菜单按钮：交给聚焦控件激活
+                            LiveOverlayPolicy.OkAction.ACTIVATE_FOCUSED ->
+                                false
+                            LiveOverlayPolicy.OkAction.OPEN_CHANNEL_LIST -> {
+                                // 单击 OK 调出直播地址列表（左分类右频道），
+                                // 同时收起底部菜单，只显示被调用的列表
                                 menuGroup = channel?.group ?: "全部"
+                                controlsVisible = false
                                 showChannelMenu = true
                                 true
                             }
@@ -1165,7 +1823,12 @@ fun LivePlayerScreen(
                 NativeEngineView(
                     engine = playEngine,
                     url = channel?.url.orEmpty(),
-                    headers = emptyMap(),
+                    headers = buildMap {
+                        channel?.ua?.takeIf { it.isNotEmpty() }
+                            ?.let { put("User-Agent", it) }
+                        channel?.referer?.takeIf { it.isNotEmpty() }
+                            ?.let { put("Referer", it) }
+                    },
                     decodeMode = decodeMode,
                     startSec = 0.0,
                     speed = 1.0f,
@@ -1174,24 +1837,19 @@ fun LivePlayerScreen(
                     onPlaying = {
                         isPlaying = it
                         if (it) {
+                            recordTtffOnce()
+                            markEnginePlayable()
                             reconnectAttempt = 0
                             reconnectHint = ""
                             consecutiveFailures = 0
                             autoAdvanceAttempt = 0
+                            pendingAutoFailure = ""
+                            pendingDecodeDegrade = false
                         }
                     },
                     onError = { msg ->
                         buffering = false
-                        if (decodeMode == DecodeMode.HARDWARE_FIRST &&
-                            !decodeDegraded
-                        ) {
-                            decodeDegraded = true
-                            reconnectHint = "硬解失败，自动降级软解…"
-                            decodeMode = DecodeMode.SOFTWARE
-                            nativeNonce++
-                        } else {
-                            handleFailure(msg)
-                        }
+                        if (!tryFlipDecode(msg)) handleFailure(msg)
                     },
                     onEnded = { handleFailure("直播流结束") },
                     modifier = Modifier.fillMaxSize()
@@ -1217,10 +1875,13 @@ fun LivePlayerScreen(
                     Text(error, color = TextMain)
                     Spacer(Modifier.height(16.dp))
                     Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                        TvButton("重试", onClick = { playAt(index) })
+                        TvButton(
+                            "重试", onClick = { playAt(index) },
+                            focusRequester = errorFocus,
+                        )
                         TvButton("下一台", onClick = { playAt(index + 1) })
-                        TvButton("返回列表", onClick = onBack)
                     }
+                    Text("按遥控返回键回上一页", color = TextSub)
                 }
             }
         }
@@ -1252,7 +1913,14 @@ fun LivePlayerScreen(
                         .border(1.dp, GlassBorder, RoundedCornerShape(14.dp))
                         .padding(horizontal = 22.dp, vertical = 14.dp),
                 ) {
-                    Text(
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        ChannelLogo(
+                            channel?.name.orEmpty(),
+                            channel?.logo.orEmpty(),
+                            Modifier.width(72.dp).height(40.dp),
+                        )
+                        Spacer(Modifier.width(14.dp))
+                        Text(
                         if (digitBuffer.isNotEmpty()) {
                             "频道号 $digitBuffer" +
                                 (digitBuffer.toIntOrNull()
@@ -1264,10 +1932,27 @@ fun LivePlayerScreen(
                         },
                         color = Color.White,
                         style = MaterialTheme.typography.headlineSmall,
-                    )
+                        )
+                    }
                     Text(
-                        "${channel?.group.orEmpty()} · 共 ${channels.size} 台 · " +
-                            "上下换台 左右切线 OK频道列表 菜单键菜单",
+                        "${channel?.group.orEmpty()} · " +
+                            (if (channel?.source == "fpk") {
+                                "飞流直播"
+                            } else {
+                                "我的订阅"
+                            }) +
+                            " · 共 ${channels.size} 台 · " +
+                            "上下换台 左右切线 OK频道列表 菜单键菜单" +
+                            if (channel?.epgNow?.isNotEmpty() == true) {
+                                "\n正在播：${channel.epgNow}" +
+                                    if (channel.epgNext.isNotEmpty()) {
+                                        " · 下一：${channel.epgNext}"
+                                    } else {
+                                        ""
+                                    }
+                            } else {
+                                ""
+                            },
                         color = TextSub,
                     )
                 }
@@ -1384,6 +2069,62 @@ fun LivePlayerScreen(
                 }
             }
         }
+        // 直播 OSD 诊断（开关在播放设置）：实际解码器/分辨率/
+        // live lag/硬解4K还是降档判定，左上角小字常显
+        if (PlaybackPrefs.osdDiag(context) && error.isEmpty()) {
+            val osdW = if (playEngine == PlayEngine.EXO) {
+                player.videoSize.width
+            } else nativeController.videoWidth
+            val osdH = if (playEngine == PlayEngine.EXO) {
+                player.videoSize.height
+            } else nativeController.videoHeight
+            val osdDecoder = if (playEngine == PlayEngine.EXO) {
+                DecodeSelect.describe(decoderName)
+            } else nativeController.decoder.ifEmpty { "初始化中" }
+            val lagSec = if (playEngine == PlayEngine.EXO) {
+                val off = player.currentLiveOffset
+                if (off == androidx.media3.common.C.TIME_UNSET) {
+                    -1.0
+                } else off / 1000.0
+            } else nativeController.liveLagSec
+            Box(
+                Modifier.fillMaxSize().padding(24.dp),
+                contentAlignment = Alignment.TopStart,
+            ) {
+                Column(
+                    Modifier.clip(RoundedCornerShape(10.dp))
+                        .background(Color(0xB3000000))
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                ) {
+                    Text(
+                        "OSD ${playEngine.label} · $osdDecoder",
+                        color = Color.White,
+                    )
+                    Text(
+                        "分辨率 ${osdW}×${osdH} · " +
+                            app.fnstream.mobile.core.DecodeCapability
+                                .verdict(
+                                    osdW, osdH, osdDecoder,
+                                    DecodeCapProbe.cap(context),
+                                ),
+                        color = Color.White,
+                    )
+                    Text(
+                        (if (app.fnstream.mobile.core.DecodeCapability
+                                .isLive(
+                                    durationSec,
+                                    playEngine == PlayEngine.EXO &&
+                                        player.isCurrentMediaItemLive,
+                                )
+                        ) "直播" else "点播") + " · live lag " +
+                            if (lagSec >= 0) {
+                            "%.1fs".format(lagSec)
+                        } else "未知",
+                        color = Color.White,
+                    )
+                }
+            }
+        }
         if (showInfo && error.isEmpty()) {
             Box(
                 Modifier.fillMaxSize().padding(32.dp),
@@ -1425,6 +2166,11 @@ fun LivePlayerScreen(
                         },
                         color = TextMain,
                     )
+                    Text(
+                        app.fnstream.mobile.core.DecodeCapability
+                            .describe(DecodeCapProbe.cap(context)),
+                        color = TextMain,
+                    )
                 }
             }
         }
@@ -1448,14 +2194,15 @@ fun LivePlayerScreen(
             }
         }
         if (controlsVisible && error.isEmpty()) {
-            Column(Modifier.fillMaxSize()) {
+            Column(
+                Modifier.fillMaxSize()
+                    .onFocusChanged { controlsFocused = it.hasFocus },
+            ) {
                 Row(
                     Modifier.fillMaxWidth().background(Color(0x80141418))
                         .padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    TvButton("返回", onClick = onBack)
-                    Spacer(Modifier.width(14.dp))
                     Text(
                         "${index + 1} · ${channel?.name.orEmpty()}",
                         color = Color.White,
@@ -1528,6 +2275,8 @@ fun LivePlayerScreen(
                         item {
                             LiveMenuButton("刷新", onClick = {
                                 // 播放刷新（重新拉流），非页面刷新
+                                pendingAutoFailure = ""
+                                pendingDecodeDegrade = false
                                 menuHint = "正在重新拉流…"
                                 playAt(index, isReconnect = true)
                             })
@@ -1555,30 +2304,23 @@ fun LivePlayerScreen(
                             LiveMenuButton(
                                 "引擎 ${playEngine.label}",
                                 onClick = {
+                                    if (isPlaying) {
+                                        lastPlayableEngine = playEngine
+                                    }
                                     playEngine = playEngine.next()
-                                    EnginePrefs.save(context, playEngine)
+                                    triedEngines = setOf(playEngine)
+                                    manualEngineSwitch = true
                                     menuHint = "已切换引擎：${playEngine.label}" +
-                                        "（${playEngine.desc}）"
+                                        "（失败自动切回可播引擎）"
                                 },
                             )
                         }
                         item {
                             LiveMenuButton(
-                                if (decodeMode ==
-                                    DecodeMode.HARDWARE_FIRST
-                                ) {
-                                    "硬解：开"
-                                } else {
-                                    "硬解：关"
-                                },
+                                DecodePolicy.hardSoftLabel(decodeMode),
                                 onClick = {
-                                    decodeMode = if (decodeMode ==
-                                        DecodeMode.HARDWARE_FIRST
-                                    ) {
-                                        DecodeMode.SOFTWARE
-                                    } else {
-                                        DecodeMode.HARDWARE_FIRST
-                                    }
+                                    decodeMode =
+                                        DecodePolicy.toggleHardSoft(decodeMode)
                                     decodeDegraded = false
                                     DecodePrefs.save(context, decodeMode)
                                     if (playEngine != PlayEngine.EXO) {
@@ -1684,6 +2426,7 @@ fun LivePlayerScreen(
                         item {
                             LiveMenuButton("频道", onClick = {
                                 menuGroup = channel?.group ?: "全部"
+                                controlsVisible = false
                                 showChannelMenu = true
                             })
                         }
@@ -1824,14 +2567,22 @@ fun LivePlayerScreen(
                 val currentFocus = remember { FocusRequester() }
                 val menuListState =
                     androidx.compose.foundation.lazy.rememberLazyListState()
-                LaunchedEffect(menuGroup) {
+                // 只在列表打开时把焦点落到当前台：先滚到该行再请求，
+                // 行组合需要一两帧，失败短重试；之后切分类焦点留在
+                // 分类列，不再被当前台行抢走（旧版每次 menuGroup 变化
+                // 都抢焦点，列表像一闪又没）。
+                LaunchedEffect(Unit) {
                     val pos = menuChannels.indexOfFirst {
                         channels.indexOf(it) == index
                     }
                     if (pos >= 0) {
-                        runCatching {
-                            menuListState.scrollToItem(pos)
-                            currentFocus.requestFocus()
+                        runCatching { menuListState.scrollToItem(pos) }
+                        repeat(4) {
+                            val ok = runCatching {
+                                currentFocus.requestFocus()
+                            }.isSuccess
+                            if (ok) return@LaunchedEffect
+                            delay(60)
                         }
                     }
                 }
@@ -1841,18 +2592,24 @@ fun LivePlayerScreen(
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                     contentPadding = PaddingValues(vertical = 6.dp),
                 ) {
-                    itemsIndexed(menuChannels) { _, ch ->
+                    itemsIndexed(
+                        menuChannels,
+                        key = { i, ch -> "$i-${ch.name}-${ch.url}" },
+                    ) { _, ch ->
                         val realIndex = channels.indexOf(ch)
                         LiveChannelRow(
                             number = realIndex + 1,
                             name = ch.name,
                             current = realIndex == index,
+                            logo = ch.logo,
                             focusRequester = if (realIndex == index) {
                                 currentFocus
                             } else {
                                 null
                             },
                             onClick = {
+                                pendingAutoFailure = ""
+                                pendingDecodeDegrade = false
                                 showChannelMenu = false
                                 playAt(realIndex)
                             },
@@ -1872,7 +2629,7 @@ fun LivePlayerScreen(
  * 地址只存本机，状态回显与诊断只显示名称/条数/状态。
  */
 @Composable
-fun DirectSubsCard(store: SessionStore) {
+fun DirectSubsCard(store: SessionStore, session: Session? = null, api: FnApi? = null) {
     var subs by remember { mutableStateOf(store.loadDirectSubs()) }
     var kind by remember { mutableStateOf(DirectSubKind.LIVE) }
     var showScan by remember { mutableStateOf(false) }
@@ -1883,6 +2640,44 @@ fun DirectSubsCard(store: SessionStore) {
     fun persist(next: List<DirectSub>) {
         subs = next
         store.saveDirectSubs(next)
+        // 订阅变更即失效：下次进直播/首页直达重新拉取，不吃旧缓存
+        LiveChannelCache.invalidate()
+    }
+
+    // fpk 飞流直播单独库：勾选/合并互切（持久化）；分类管理台勾选
+    var zhiboPrefs by remember { mutableStateOf(store.loadZhiboPrefs()) }
+    var zhiboCats by remember {
+        mutableStateOf<List<Pair<String, Int>>>(emptyList())
+    }
+    var zhiboStatus by remember { mutableStateOf("") }
+    fun persistZhibo(next: app.fnstream.mobile.core.ZhiboPrefs) {
+        zhiboPrefs = next
+        store.saveZhiboPrefs(next)
+        ZhiboCache.invalidate()
+        LiveChannelCache.invalidate()
+    }
+    fun loadZhiboCats(force: Boolean = false) {
+        if (session == null || api == null) {
+            zhiboStatus = "未连接 NAS，无法读取飞流直播分类"
+            return
+        }
+        zhiboStatus = "正在读取飞流直播分类…"
+        scope.launch {
+            try {
+                val z = ZhiboCache.load(api, session, force)
+                zhiboCats = z.categories
+                zhiboStatus = "飞流直播 ${z.categories.size} 个分类、" +
+                    "${z.channels.map { it.name }.distinct().size} 台/" +
+                    "${z.channels.size} 线" +
+                    if (z.probeText.isNotEmpty()) " · ${z.probeText}" else ""
+            } catch (e: Exception) {
+                zhiboStatus = "读取失败：${e.message}" +
+                    "（NAS 需装直播恢复版 fpk 并在管理台加直播订阅）"
+            }
+        }
+    }
+    LaunchedEffect(zhiboPrefs.enabled) {
+        if (zhiboPrefs.enabled) loadZhiboCats(force = true)
     }
 
     fun testSub(sub: DirectSub) {
@@ -1928,6 +2723,80 @@ fun DirectSubsCard(store: SessionStore) {
             color = TextSub,
             style = MaterialTheme.typography.bodySmall,
         )
+        // 飞流直播（fpk）单独库勾选 + 与订阅合并/互切
+        Column(
+            Modifier.fillMaxWidth()
+                .clip(RoundedCornerShape(12.dp))
+                .background(Color(0x331C1C22))
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                "飞流直播（NAS 电视直播）", color = TextMain,
+                style = MaterialTheme.typography.bodyLarge,
+            )
+            Text(
+                "NAS 管理台「直播频道」加订阅并测活后，这里直接对接，" +
+                    "只出活线；上下换台、左右切线、OK 弹出地址列表。" +
+                    "分类在 NAS 管理台勾选，这里按服务端返回呈现。",
+                color = TextSub,
+                style = MaterialTheme.typography.bodySmall,
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TvChip(
+                    if (zhiboPrefs.enabled) {
+                        "☑ 飞流直播单独库"
+                    } else {
+                        "☐ 飞流直播单独库"
+                    },
+                    selected = zhiboPrefs.enabled,
+                    onClick = {
+                        persistZhibo(
+                            zhiboPrefs.copy(enabled = !zhiboPrefs.enabled),
+                        )
+                    },
+                )
+                TvButton("刷新分类", onClick = { loadZhiboCats(force = true) })
+            }
+            if (zhiboPrefs.enabled) {
+                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    TvChip(
+                        "与订阅合并",
+                        selected = zhiboPrefs.mode == LiveSourceMode.MERGE,
+                        onClick = {
+                            persistZhibo(
+                                zhiboPrefs.copy(mode = LiveSourceMode.MERGE),
+                            )
+                        },
+                    )
+                    TvChip(
+                        "与订阅互切",
+                        selected = zhiboPrefs.mode == LiveSourceMode.SWITCH,
+                        onClick = {
+                            persistZhibo(
+                                zhiboPrefs.copy(mode = LiveSourceMode.SWITCH),
+                            )
+                        },
+                    )
+                }
+                Text(
+                    if (zhiboPrefs.mode == LiveSourceMode.MERGE) {
+                        "合并：同台线路合并去重成一台多线，左右切线跨来源。"
+                    } else {
+                        "互切：直播页顶部「飞流直播/我的订阅」分组切换，" +
+                            "上下换台只在当前来源内。"
+                    },
+                    color = TextSub,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+            if (zhiboStatus.isNotEmpty()) {
+                Text(
+                    zhiboStatus, color = Accent,
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+        }
         if (subs.isEmpty()) {
             Text("暂无直接订阅，在下面添加。", color = TextSub)
         }

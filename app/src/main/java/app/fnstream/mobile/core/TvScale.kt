@@ -11,14 +11,15 @@ package app.fnstream.mobile.core
  */
 object TvScale {
     /** 海报墙最小列宽（原 190dp）。 */
-    const val POSTER_MIN_WIDTH_DP = 130
-    const val POSTER_GAP_H_DP = 14
-    const val POSTER_GAP_V_DP = 12
-    const val GRID_PADDING_H_DP = 8
-    const val GRID_PADDING_V_DP = 4
+    const val POSTER_MIN_WIDTH_DP = 160
+    const val POSTER_COLUMNS = 5
+    const val POSTER_GAP_H_DP = 18
+    const val POSTER_GAP_V_DP = 16
+    const val GRID_PADDING_H_DP = 10
+    const val GRID_PADDING_V_DP = 8
 
     /** 首页最近观看卡宽（与海报墙同规格）。 */
-    const val RECENT_CARD_WIDTH_DP = 130
+    const val RECENT_CARD_WIDTH_DP = 162
 
     /** 首页六大按钮高（原 132dp）。 */
     const val HOME_BUTTON_HEIGHT_DP = 92

@@ -20,7 +20,26 @@ data class EpgProgram(
 data class EpgData(
     val byChannelId: Map<String, List<EpgProgram>>,
     val nameToId: Map<String, String>,
+    val iconById: Map<String, String> = emptyMap(),
 ) {
+    fun logoFor(tvgId: String, tvgName: String, name: String): String {
+        iconById[tvgId]?.let { return it }
+        iconById.entries.firstOrNull {
+            it.key.equals(tvgId, true)
+        }?.let { return it.value }
+        for (n in listOf(name, tvgName)) {
+            if (n.isEmpty()) continue
+            nameToId[n]?.let { id -> iconById[id]?.let { return it } }
+            val k = ChannelNameNormalizer.key(n)
+            nameToId.entries.firstOrNull {
+                ChannelNameNormalizer.key(it.key) == k
+            }?.let { e -> iconById[e.value]?.let { return it } }
+            iconById.entries.firstOrNull {
+                ChannelNameNormalizer.key(it.key) == k
+            }?.let { return it.value }
+        }
+        return ""
+    }
     /** 按 tvg-id 优先、频道名兜底匹配节目表。 */
     fun programsFor(tvgId: String, channelName: String): List<EpgProgram> {
         if (tvgId.isNotEmpty()) {
@@ -29,6 +48,10 @@ data class EpgData(
         nameToId[channelName]?.let { id ->
             byChannelId[id]?.let { return it }
         }
+        val k = ChannelNameNormalizer.key(channelName)
+        nameToId.entries.firstOrNull {
+            ChannelNameNormalizer.key(it.key) == k
+        }?.let { e -> byChannelId[e.value]?.let { return it } }
         return byChannelId[channelName].orEmpty()
     }
 }
@@ -62,11 +85,22 @@ object EpgParser {
         setOf(RegexOption.DOT_MATCHES_ALL, RegexOption.IGNORE_CASE),
     )
 
-    fun parse(xml: String): EpgData {
+    fun parse(xml: String, baseUrl: String = ""): EpgData {
         val nameToId = mutableMapOf<String, String>()
+        val iconById = mutableMapOf<String, String>()
+        val iconRegex = Regex(
+            "<icon\\b[^>]*\\bsrc\\s*=\\s*[\"']([^\"']+)[\"']",
+            RegexOption.IGNORE_CASE,
+        )
         for (match in channelRegex.findAll(xml)) {
             val id = attr(match.groupValues[1], "id")
             if (id.isEmpty()) continue
+            iconRegex.find(match.groupValues[2])?.let { im ->
+                val logo = cleanLogoUrl(
+                    decodeXml(im.groupValues[1]), baseUrl,
+                )
+                if (logo.isNotEmpty()) iconById.putIfAbsent(id, logo)
+            }
             for (nameMatch in displayNameRegex.findAll(match.groupValues[2])) {
                 val name = decodeXml(nameMatch.groupValues[1]).trim()
                 if (name.isNotEmpty()) nameToId.putIfAbsent(name, id)
@@ -103,6 +137,7 @@ object EpgParser {
                 list.sortedBy { it.startMs }
             },
             nameToId = nameToId,
+            iconById = iconById,
         )
     }
 

@@ -23,6 +23,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
@@ -326,6 +327,16 @@ fun QrOutlinedTextField(
             trailingIcon = trailingIcon,
             keyboardOptions = keyboardOptions,
             keyboardActions = keyboardActions,
+            colors = OutlinedTextFieldDefaults.colors(
+                focusedTextColor = TextMain, unfocusedTextColor = TextMain,
+                focusedLabelColor = Accent, unfocusedLabelColor = TextSub,
+                focusedBorderColor = Accent, unfocusedBorderColor = GlassBorder,
+                focusedPlaceholderColor = TextSub,
+                unfocusedPlaceholderColor = TextSub,
+                cursorColor = Accent,
+                focusedContainerColor = ThemeState.palette.chipBg,
+                unfocusedContainerColor = ThemeState.palette.chipBg,
+            ),
             modifier = Modifier.weight(1f)
                 .onPreviewKeyEvent { event ->
                     // 点输入框（OK/回车）弹二维码卡，照参考形态

@@ -194,7 +194,7 @@ fun WebLoginDialog(
                 onToken(token, finalBase)
             } catch (e: Exception) {
                 val msg = (e as? ApiException)?.userMessage() ?: e.message.orEmpty()
-                fail("换令牌失败：$msg。请截图此页定责，或返回原生登录。")
+                fail("换令牌失败：$msg。请截图此页定责，或按遥控返回键回到原生登录。")
             }
         }
     }
@@ -373,7 +373,7 @@ fun WebLoginDialog(
             target.loadUrl(url)
         } catch (e: Exception) {
             val msg = (e as? ApiException)?.userMessage() ?: e.message.orEmpty()
-            fail("读取 NAS 授权配置失败：$msg。可重试、直接打开 NAS 页面，或返回原生登录。")
+            fail("读取 NAS 授权配置失败：$msg。可重试、直接打开 NAS 页面，或按遥控返回键回到原生登录。")
         }
     }
 
@@ -391,7 +391,7 @@ fun WebLoginDialog(
             onDismissRequest = {
                 prompt.handler.cancel()
                 certPrompt = null
-                fail("已取消信任网页证书，网页授权停止。可重试或返回原生登录。")
+                fail("已取消信任网页证书，网页授权停止。可重试或按遥控返回键回到原生登录。")
             },
             title = { Text("网页证书确认") },
             text = {
@@ -425,7 +425,7 @@ fun WebLoginDialog(
                 TvButton("取消", onClick = {
                     prompt.handler.cancel()
                     certPrompt = null
-                    fail("已取消信任网页证书，网页授权停止。可重试或返回原生登录。")
+                    fail("已取消信任网页证书，网页授权停止。可重试或按遥控返回键回到原生登录。")
                 })
             },
         )
@@ -465,9 +465,15 @@ fun WebLoginDialog(
                 }
                 Spacer(Modifier.height(6.dp))
             }
-            Row(Modifier.fillMaxWidth()) {
-                TvButton("返回原生登录", onClick = onDismiss, modifier = Modifier.weight(1f))
-                Spacer(Modifier.padding(horizontal = 4.dp))
+            Row(
+                Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    "按遥控返回键回到原生登录",
+                    color = TextSub,
+                    modifier = Modifier.weight(1f),
+                )
                 TvButton("重试", onClick = { retry() }, modifier = Modifier.weight(1f))
             }
             Spacer(Modifier.height(8.dp))
@@ -596,7 +602,7 @@ fun WebLoginDialog(
                                         lastError = WebOAuth.sanitizeDiagnostic(msg)
                                         Diag.log("weblogin", lastError)
                                         if (request.isForMainFrame) {
-                                            fail("授权页加载失败：$lastError。可重试或返回原生登录。")
+                                            fail("授权页加载失败：$lastError。可重试或按遥控返回键回到原生登录。")
                                         }
                                     }
 
@@ -718,10 +724,9 @@ fun WebLoginDialog(
                             modifier = Modifier.fillMaxWidth(),
                         )
                         Spacer(Modifier.height(8.dp))
-                        TvButton(
-                            "返回原生登录",
-                            onClick = onDismiss,
-                            modifier = Modifier.fillMaxWidth(),
+                        Text(
+                            "按遥控返回键回到原生登录",
+                            color = Color(0xFF64748B),
                         )
                     }
                 }

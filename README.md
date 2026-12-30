@@ -46,8 +46,15 @@
 
 正式包名 `app.fnstream.mobile.tv`（与 QA 并行包 `app.fnstream.mobile.tv.qa`
 不同，装正式版需重新配对）；最低 Android 8.0（API 26），横屏 leanback。
-本地存在 `qa-debug.keystore` 时正式包用它签名（密钥不入仓）；公开克隆
-无密钥时产出未签名包，需自行签名后安装。
+正式签名只有一把固定钥匙，仓外保管、绝不入仓、绝不现生成；证书
+SHA-256 `b5d6b5909b2620e7207d29813e8f9f952b06fbfc0cb721f1a9171bc0edf8ea63`，
+与 1.0.0 正式版一致，后续正式包同签名覆盖升级。构建时经环境变量
+`FNSTREAM_TV_KEYSTORE` / `FNSTREAM_TV_STORE_PASSWORD` /
+`FNSTREAM_TV_KEY_ALIAS` / `FNSTREAM_TV_KEY_PASSWORD` 注入，或仓外属性文件
+`FNSTREAM_TV_SIGNING_PROPERTIES`（默认 `~/.config/fnstream-tv/signing.properties`）。
+CI 用 GitHub Secrets `FNSTREAM_TV_KEYSTORE_BASE64` 等四项注入。没配钥匙时
+release 产出未签名包，不可用临时 debug 签名冒充正式包——临时签名包与
+正式包签名不一致，用户装不上。`qa-debug.keystore` 只签并行 QA 包。
 
 ## 播放设置
 
