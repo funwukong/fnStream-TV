@@ -171,6 +171,40 @@ object PlaybackPrefs {
     fun saveMpvConf(context: Context, text: String) =
         prefs(context).edit().putString("mpv_conf", text).apply()
 
+    /** HLS 广告拦截（1.0.13）：默认开，加密清单不拦，可关。 */
+    fun hlsAdBlock(context: Context): Boolean =
+        prefs(context).getBoolean("hls_ad_block", true)
+
+    fun saveHlsAdBlock(context: Context, on: Boolean) =
+        prefs(context).edit().putBoolean("hls_ad_block", on).apply()
+
+    /** MPV 后端档位（1.0.13）：自动沿用旧 gpu-next/vulkan 开关。 */
+    fun mpvBackendTier(
+        context: Context,
+    ): app.fnstream.mobile.core.MpvBackendTier =
+        app.fnstream.mobile.core.MpvBackendTier.fromKey(
+            prefs(context).getString("mpv_backend_tier", null)
+        )
+
+    fun saveMpvBackendTier(
+        context: Context,
+        tier: app.fnstream.mobile.core.MpvBackendTier,
+    ) = prefs(context).edit()
+        .putString("mpv_backend_tier", tier.key).apply()
+
+    /** 播放倍速持久化（1.0.13 换源换集/重进保持一致）。 */
+    fun playSpeed(context: Context): Float =
+        app.fnstream.mobile.core.PlaybackContinuity.normalizeSpeed(
+            prefs(context).getFloat("play_speed", 1.0f)
+        )
+
+    fun savePlaySpeed(context: Context, speed: Float) =
+        prefs(context).edit().putFloat(
+            "play_speed",
+            app.fnstream.mobile.core.PlaybackContinuity
+                .normalizeSpeed(speed),
+        ).apply()
+
     /** 解析 mpv.conf 为选项表（纯逻辑可单测）。 */
     fun parseMpvConf(text: String): Map<String, String> =
         text.lines().mapNotNull { line ->
@@ -301,6 +335,12 @@ fun PlaybackSettingsCard() {
             PlaybackPrefs.preloadSec(context)
         )
     }
+    var hlsAdBlock by remember {
+        mutableStateOf(PlaybackPrefs.hlsAdBlock(context))
+    }
+    var mpvTier by remember {
+        mutableStateOf(PlaybackPrefs.mpvBackendTier(context))
+    }
     var showMpvConf by remember {
         mutableStateOf(false)
     }
@@ -395,9 +435,30 @@ fun PlaybackSettingsCard() {
             decodeMode = decodeMode.next()
             DecodePrefs.save(context, decodeMode)
         }
+        SettingRow(
+            "HLS广告拦截",
+            (if (hlsAdBlock) "开" else "关") + " · " +
+                app.fnstream.mobile.core.HlsAdStats.summary(),
+        ) {
+            hlsAdBlock = !hlsAdBlock
+            PlaybackPrefs.saveHlsAdBlock(context, hlsAdBlock)
+        }
+        SettingRow("MPV后端档位", mpvTier.label) {
+            mpvTier = mpvTier.next()
+            PlaybackPrefs.saveMpvBackendTier(context, mpvTier)
+        }
+        SettingRow(
+            "MPV版本",
+            app.fnstream.mobile.core.MpvBackendPolicy
+                .versionSummary("", ""),
+        ) {}
+        SettingRow("杜比视界路径", DolbyVisionProbe.summary(context)) {}
         Text(
             "三引擎 EXO/IJK/MPV 直播点播共用；gpu-next/vulkan/mpv.conf " +
-                "只对 MPV 生效；长按 OK 倍速播放、松开恢复。",
+                "只对 MPV 生效；长按 OK 倍速播放、松开恢复。" +
+                "HLS 广告拦截只对 EXO 生效（加密清单不拦，误杀熔断放行），" +
+                "MPV/IJK 内部拉清单拦不了。MPV native 本包未升级" +
+                "（离线仓只有 libmpv-android 1.0.0），后端档位改后重进播放生效。",
             color = TextSub,
             style = MaterialTheme
                 .typography.bodySmall,

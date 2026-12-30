@@ -1860,20 +1860,66 @@ private fun DetailScreen(
     ) + shown.genres + item.genres
     val playFocus = remember { FocusRequester() }
     val firstLineFocus = remember { FocusRequester() }
+    // 动态按钮稳定 ID 焦点链（1.0.13）：线路/季/选集/动作
+    // 全部注册，从播放返回详情回原卡片/原按钮
+    val focusRegistry = remember {
+        mutableMapOf<String, FocusRequester>()
+    }
+    fun regFocus(id: String): FocusRequester =
+        focusRegistry.getOrPut(id) { FocusRequester() }
+    fun onDetailFocused(id: String) {
+        FocusMemory.detailGuid = item.guid
+        FocusMemory.detailFocusId = id
+    }
     var focusDone by remember { mutableStateOf(false) }
     var showOverview by remember { mutableStateOf(false) }
     LaunchedEffect(detail, children.size, episodes.size) {
         if (!focusDone && (detail != null || children.isNotEmpty())) {
-            focusDone = true
-            runCatching {
-                if (children.isEmpty() && shown.canPlay && !shown.isDirectory) {
-                    playFocus.requestFocus()
-                } else if (children.isNotEmpty()) {
-                    firstLineFocus.requestFocus()
-                } else {
-                    playFocus.requestFocus()
+            // 恢复目标在选集/线路里但列表还没加载完：等下一轮，
+            // 不先落到别处把 focusDone 用掉
+            val wantId = if (FocusMemory.detailGuid == item.guid) {
+                FocusMemory.detailFocusId
+            } else {
+                ""
+            }
+            if ((wantId.startsWith("episode:") && episodes.isEmpty() &&
+                    seasons.isNotEmpty()) ||
+                (wantId.startsWith("line:") && children.isEmpty() &&
+                    item.isDirectory)
+            ) {
+                return@LaunchedEffect
+            }
+            // 先等一帧让动态按钮注册进焦点链再恢复
+            kotlinx.coroutines.delay(60)
+            val restoreId = if (FocusMemory.detailGuid == item.guid) {
+                app.fnstream.mobile.core.FocusRestorePolicy
+                    .pickRestore(
+                        FocusMemory.detailFocusId,
+                        focusRegistry.keys.toList(),
+                    )
+            } else {
+                null
+            }
+            val restored = restoreId?.let { id ->
+                runCatching {
+                    focusRegistry[id]?.requestFocus()
+                    true
+                }.getOrDefault(false)
+            } ?: false
+            if (!restored) {
+                runCatching {
+                    if (children.isEmpty() && shown.canPlay &&
+                        !shown.isDirectory
+                    ) {
+                        playFocus.requestFocus()
+                    } else if (children.isNotEmpty()) {
+                        firstLineFocus.requestFocus()
+                    } else {
+                        playFocus.requestFocus()
+                    }
                 }
             }
+            focusDone = true
         }
     }
     fun toggleFavorite() {
@@ -2010,6 +2056,11 @@ private fun DetailScreen(
                                     )
                                 },
                                 focusRequester = playFocus,
+                                focusId = "action:play",
+                                onFocused = { id ->
+                                    focusRegistry[id] = playFocus
+                                    onDetailFocused(id)
+                                },
                             )
                         }
                         TvButton(
@@ -2017,6 +2068,9 @@ private fun DetailScreen(
                             onClick = { showOverview = !showOverview },
                             selected = showOverview,
                             enabled = shown.overview.isNotEmpty(),
+                            focusRequester = regFocus("action:overview"),
+                            focusId = "action:overview",
+                            onFocused = { onDetailFocused(it) },
                         )
                         TvButton(
                             if (favorite) "已收藏" else "收藏",
@@ -2028,8 +2082,10 @@ private fun DetailScreen(
                             ) {
                                 playFocus
                             } else {
-                                null
+                                regFocus("action:favorite")
                             },
+                            focusId = "action:favorite",
+                            onFocused = { onDetailFocused(it) },
                         )
                         TvButton(
                             "换源",
@@ -2037,6 +2093,9 @@ private fun DetailScreen(
                                 runCatching { firstLineFocus.requestFocus() }
                             },
                             enabled = children.isNotEmpty(),
+                            focusRequester = regFocus("action:source"),
+                            focusId = "action:source",
+                            onFocused = { onDetailFocused(it) },
                         )
                     }
                     if (children.isEmpty()) {
@@ -2092,7 +2151,20 @@ private fun DetailScreen(
                                 focusRequester = if (child == children.first()) {
                                     firstLineFocus
                                 } else {
-                                    null
+                                    regFocus(
+                                        app.fnstream.mobile.core
+                                            .FocusRestorePolicy
+                                            .stableId("line", child.guid)
+                                    )
+                                },
+                                focusId = app.fnstream.mobile.core
+                                    .FocusRestorePolicy
+                                    .stableId("line", child.guid),
+                                onFocused = { id ->
+                                    if (child == children.first()) {
+                                        focusRegistry[id] = firstLineFocus
+                                    }
+                                    onDetailFocused(id)
                                 },
                             )
                         }
@@ -2115,6 +2187,9 @@ private fun DetailScreen(
                                 selectedSeason = index
                                 scope.launch { loadEpisodes(season) }
                             },
+                            focusRequester = regFocus("season:$index"),
+                            focusId = "season:$index",
+                            onFocused = { onDetailFocused(it) },
                         )
                     }
                 }
@@ -2157,6 +2232,9 @@ private fun DetailScreen(
                                     )
                                 },
                                 modifier = Modifier.fillMaxWidth().height(40.dp),
+                                focusRequester = regFocus("episode:$index"),
+                                focusId = "episode:$index",
+                                onFocused = { onDetailFocused(it) },
                             )
                         }
                     }
@@ -2217,7 +2295,7 @@ private fun SettingsScreen(
                 verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("主题", color = TextMain,
                     style = MaterialTheme.typography.titleMedium)
-                Text("共三套：深蓝灰横幅推荐、影院、Liquid Glass 液态玻璃；切换立即生效，重启保持。",
+                Text("三套内置：深蓝灰横幅推荐、影院、Liquid Glass 液态玻璃；另可自定义主题色与壁纸，切换立即生效，重启保持，旧偏好不丢。",
                     color = TextSub, style = MaterialTheme.typography.bodySmall)
                 LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                     items(app.fnstream.mobile.core.TvTheme.entries) { t ->
@@ -2232,6 +2310,105 @@ private fun SettingsScreen(
                             },
                         )
                     }
+                }
+                // 自定义主题色：颜色代码校验 + 预置色一键选
+                var customColorText by remember {
+                    mutableStateOf(
+                        app.fnstream.mobile.core.UiThemePrefs
+                            .customColorHex(context)
+                    )
+                }
+                var customColorStatus by remember { mutableStateOf("") }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    QrOutlinedTextField(
+                        value = customColorText,
+                        onValueChange = { customColorText = it },
+                        scanLabel = "自定义主题色",
+                        label = { Text("颜色代码（#RRGGBB）") },
+                        placeholder = { Text("如 #E50914") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TvButton("应用自定义色", onClick = {
+                        customColorStatus = if (ThemeState.setCustomColor(
+                                context, customColorText,
+                            )
+                        ) {
+                            "已应用自定义主题色 " +
+                                app.fnstream.mobile.core.CustomTheme
+                                    .toHex(ThemeState.customColorArgb)
+                        } else {
+                            "颜色代码格式不对，用 #RRGGBB（如 #E50914）"
+                        }
+                    })
+                }
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(
+                        app.fnstream.mobile.core.CustomTheme.PRESET_COLORS
+                    ) { hex ->
+                        TvButton(hex, onClick = {
+                            customColorText = hex
+                            if (ThemeState.setCustomColor(context, hex)) {
+                                customColorStatus = "已应用自定义主题色 $hex"
+                            }
+                        })
+                    }
+                }
+                if (customColorStatus.isNotEmpty()) {
+                    Text(customColorStatus, color = Accent,
+                        style = MaterialTheme.typography.bodySmall)
+                }
+                // 壁纸选择：预置渐变/自定义图片，持久化全表面生效
+                var wallpaperUrlText by remember {
+                    mutableStateOf(ThemeState.wallpaperUrl)
+                }
+                var wallpaperStatus by remember { mutableStateOf("") }
+                Text(
+                    "壁纸：" + ThemeState.wallpaper.label +
+                        "（点按钮切换，重启保持）",
+                    color = TextMain,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    items(app.fnstream.mobile.core.Wallpaper.entries) { w ->
+                        TvButton(
+                            (if (ThemeState.wallpaper == w) "☑ " else "☐ ") +
+                                w.label,
+                            selected = ThemeState.wallpaper == w,
+                            onClick = { ThemeState.setWallpaper(context, w) },
+                        )
+                    }
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    QrOutlinedTextField(
+                        value = wallpaperUrlText,
+                        onValueChange = { wallpaperUrlText = it },
+                        scanLabel = "壁纸图片地址",
+                        label = { Text("自定义壁纸图片地址") },
+                        placeholder = { Text("https://…/wallpaper.jpg") },
+                        singleLine = true,
+                        modifier = Modifier.weight(1f),
+                    )
+                    TvButton("应用壁纸", onClick = {
+                        wallpaperStatus = if (ThemeState.setWallpaperUrl(
+                                context, wallpaperUrlText,
+                            )
+                        ) {
+                            "已应用自定义壁纸"
+                        } else {
+                            "壁纸地址不对，只收 http/https 图片地址"
+                        }
+                    })
+                }
+                if (wallpaperStatus.isNotEmpty()) {
+                    Text(wallpaperStatus, color = Accent,
+                        style = MaterialTheme.typography.bodySmall)
                 }
             }
         }

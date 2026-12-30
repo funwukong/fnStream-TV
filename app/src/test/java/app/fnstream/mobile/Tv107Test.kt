@@ -9,8 +9,8 @@ class Tv107Test {
 
     @Test
     fun themesTwoNewLightPlusCinema() {
-        // 1.0.9 只留三套，旧浅色偏好迁移深蓝灰
-        assertEquals(3, TvTheme.entries.size)
+        // 1.0.9 只留三套内置，1.0.13 加自定义；旧浅色迁移深蓝灰
+        assertEquals(4, TvTheme.entries.size)
         assertEquals(TvTheme.DEEP_BLUE_GRAY, TvTheme.fromKey("ice_blue"))
         assertEquals(TvTheme.CINEMA, TvTheme.fromKey(null))
         assertEquals(TvTheme.CINEMA, TvTheme.fromKey("bogus"))

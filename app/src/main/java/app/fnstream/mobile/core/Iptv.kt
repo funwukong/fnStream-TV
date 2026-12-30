@@ -16,10 +16,32 @@ data class IptvChannel(
     /** 线路要求的 User-Agent / Referer（fpk 随线下发，播放时带上）。 */
     val ua: String = "",
     val referer: String = "",
+    /**
+     * 逐线请求头（1.0.13）：#EXTHTTP/#EXTVLCOPT/#KODIPROP/行尾
+     * 管道参数解析的全部头（含 Origin/自定义头），三引擎播放带上；
+     * ua/referer 为其中两项的快捷字段（fpk 旧路兼容）。
+     */
+    val headers: Map<String, String> = emptyMap(),
+    /** 线路声明格式：hls/dash/ism/ts/mp4 等，空=按地址嗅探。 */
+    val format: String = "",
+    /** DRM 声明（KODIPROP license_*），只解析传递 EXO，不内置密钥。 */
+    val drm: DrmDecl? = null,
     /** fpk 接口附带的当前/下一节目（无则空）。 */
     val epgNow: String = "",
     val epgNext: String = "",
-)
+) {
+    /** 播放实际带上的头：逐线头为准，ua/referer 快捷字段补缺。 */
+    fun effectiveHeaders(): Map<String, String> {
+        if (headers.isEmpty() && ua.isEmpty() && referer.isEmpty()) {
+            return emptyMap()
+        }
+        val out = LinkedHashMap<String, String>()
+        if (ua.isNotEmpty()) out["User-Agent"] = ua
+        if (referer.isNotEmpty()) out["Referer"] = referer
+        LineHeaders.mergeInto(out, headers)
+        return out
+    }
+}
 
 
 /**
@@ -104,6 +126,19 @@ object IptvParser {
         var pendingTvgName = ""
         var extGrp = ""
         var epgUrl = ""
+        // 逐线头/format/DRM 待定状态：标签行累积，地址行落到该线后清零
+        val pendingHeaders = LinkedHashMap<String, String>()
+        var pendingFormat = ""
+        var pendingDrmType: DrmType? = null
+        var pendingLicenseKey: String? = null
+        val pendingLicenseHeaders = LinkedHashMap<String, String>()
+        fun resetPending() {
+            pendingName = ""; pendingGroup = ""; pendingLogo = ""
+            pendingTvgId = ""; pendingTvgName = ""
+            pendingHeaders.clear(); pendingFormat = ""
+            pendingDrmType = null; pendingLicenseKey = null
+            pendingLicenseHeaders.clear()
+        }
         for (rawLine in text.lineSequence()) {
             val line = rawLine.trim()
             if (line.isEmpty()) continue
@@ -128,6 +163,20 @@ object IptvParser {
                         .firstOrNull { it.isNotEmpty() }.orEmpty()
                     pendingTvgId = attr(line, "tvg-id")
                     pendingTvgName = attr(line, "tvg-name")
+                    // EXTINF 内嵌头属性（部分订阅写法）
+                    val extUa = attr(line, "http-user-agent")
+                    if (extUa.isNotEmpty()) {
+                        LineHeaders.mergeInto(
+                            pendingHeaders, mapOf("User-Agent" to extUa),
+                        )
+                    }
+                    val extRef = attr(line, "http-referrer")
+                        .ifEmpty { attr(line, "http-referer") }
+                    if (extRef.isNotEmpty()) {
+                        LineHeaders.mergeInto(
+                            pendingHeaders, mapOf("Referer" to extRef),
+                        )
+                    }
                     val comma = commaOutsideQuotes(line)
                     pendingName = if (comma >= 0) {
                         line.substring(comma + 1).trim()
@@ -139,22 +188,66 @@ object IptvParser {
                 line.startsWith("#EXTGRP", true) -> {
                     extGrp = line.substringAfter(':', "").trim()
                 }
+                line.startsWith("#EXTHTTP", true) -> {
+                    LineHeaders.mergeInto(
+                        pendingHeaders, LineHeaders.parseExtHttp(line),
+                    )
+                }
+                line.startsWith("#EXTVLCOPT", true) -> {
+                    LineHeaders.mergeInto(
+                        pendingHeaders, LineHeaders.parseExtVlcOpt(line),
+                    )
+                }
+                line.startsWith("#KODIPROP", true) -> {
+                    val kp = KodiPropParser.parse(line)
+                    LineHeaders.mergeInto(pendingHeaders, kp.headers)
+                    if (kp.format.isNotEmpty()) pendingFormat = kp.format
+                    if (kp.drmType != null) pendingDrmType = kp.drmType
+                    if (kp.licenseKey != null) {
+                        pendingLicenseKey = kp.licenseKey
+                    }
+                    LineHeaders.mergeInto(
+                        pendingLicenseHeaders, kp.licenseHeaders,
+                    )
+                }
                 line.startsWith("#") -> Unit // 其它标签行忽略
                 else -> {
-                    if (isStreamUrl(line)) {
+                    // 行尾管道参数最后套用，覆盖标签头
+                    val pipe = LineHeaders.parsePipe(line)
+                    if (isStreamUrl(pipe.url)) {
+                        val headers = LinkedHashMap<String, String>()
+                        LineHeaders.mergeInto(headers, pendingHeaders)
+                        LineHeaders.mergeInto(headers, pipe.headers)
+                        val drm = if (pendingDrmType != null ||
+                            pendingLicenseKey != null
+                        ) {
+                            DrmDecl(
+                                type = pendingDrmType ?: DrmType.UNKNOWN,
+                                licenseKey = pendingLicenseKey.orEmpty(),
+                                licenseHeaders =
+                                    LinkedHashMap(pendingLicenseHeaders),
+                            )
+                        } else {
+                            null
+                        }
                         out += IptvChannel(
                             name = pendingName.ifEmpty { "未命名频道" },
-                            url = line,
+                            url = pipe.url,
                             group = pendingGroup.ifEmpty { extGrp }
                                 .ifEmpty { "未分组" },
                             logo = pendingLogo,
                             tvgId = pendingTvgId,
                             epgUrl = epgUrl,
                             tvgName = pendingTvgName,
+                            ua = headers["User-Agent"].orEmpty(),
+                            referer = headers["Referer"].orEmpty(),
+                            headers = headers,
+                            format = pipe.format
+                                .ifEmpty { pendingFormat },
+                            drm = drm,
                         )
                     }
-                    pendingName = ""; pendingGroup = ""; pendingLogo = ""
-                    pendingTvgId = ""; pendingTvgName = ""
+                    resetPending()
                 }
             }
         }
@@ -214,11 +307,17 @@ object IptvParser {
                     url = line.substringAfter(' ').trim()
                 }
             }
-            if (isStreamUrl(url)) {
+            // txt 同样兼容行尾管道参数（逐线头/format）
+            val pipe = LineHeaders.parsePipe(url)
+            if (isStreamUrl(pipe.url)) {
                 out += IptvChannel(
                     name = name.ifEmpty { "未命名频道" },
-                    url = url,
+                    url = pipe.url,
                     group = group,
+                    ua = pipe.headers["User-Agent"].orEmpty(),
+                    referer = pipe.headers["Referer"].orEmpty(),
+                    headers = pipe.headers,
+                    format = pipe.format,
                 )
             }
         }

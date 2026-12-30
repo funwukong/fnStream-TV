@@ -21,8 +21,8 @@ android {
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         minSdk = 26
         targetSdk = 35
-        versionCode = 112
-        versionName = "1.0.12"
+        versionCode = 114
+        versionName = "1.0.14"
         buildConfigField("boolean", "IS_TV", "true")
     }
 

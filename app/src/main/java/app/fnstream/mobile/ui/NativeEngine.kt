@@ -63,9 +63,12 @@ object EngineFallback {
         current: PlayEngine,
         tried: Set<PlayEngine>,
         lastPlayable: PlayEngine?,
+        preferredOrder: List<PlayEngine>? = null,
     ): PlayEngine? {
-        val order = listOfNotNull(lastPlayable) +
-            listOf(PlayEngine.EXO, PlayEngine.IJK, PlayEngine.MPV)
+        // 1.0.14：4K/8K 直播回退顺序 EXO→IJK→MPV（MPV 易落
+        // hwdec=no 软解黑屏，放最后），不被上一台可播引擎插队。
+        val order = preferredOrder ?: (listOfNotNull(lastPlayable) +
+            listOf(PlayEngine.EXO, PlayEngine.IJK, PlayEngine.MPV))
         return order.firstOrNull { it != current && it !in tried }
     }
 }
@@ -100,6 +103,20 @@ class NativeController {
     @Volatile var decoder: String = ""
     @Volatile var audioInfo: String = ""
     @Volatile var liveLagSec: Double = -1.0
+    /**
+     * 原生轨道（1.0.13）：MPV track-list / IJK getTrackInfo
+     * 快照，refreshTracks 现读引擎，selectTrack 按 kind+id 切换
+     * （字幕 id=-1 表示关闭）。列不出时 tracks 为空，界面明示。
+     */
+    @Volatile var tracks: List<app.fnstream.mobile.core.NativeTrack> =
+        emptyList()
+    var refreshTracks: () -> Unit = {}
+    var selectTrack: (
+        app.fnstream.mobile.core.NativeTrackKind, Int,
+    ) -> Unit = { _, _ -> }
+    /** MPV 运行时版本（mpv-version/ffmpeg-version 属性实读）。 */
+    @Volatile var mpvVersion: String = ""
+    @Volatile var ffmpegVersion: String = ""
 }
 
 /**
@@ -202,7 +219,7 @@ private fun IjkView(
     onEnded: () -> Unit,
     onVideoSize: (Int, Int) -> Unit = { _, _ -> },
 ) {
-    val player = remember(url, decodeMode) {
+    val player = remember(url, decodeMode, headers) {
         runCatching { IjkMediaPlayer.loadLibrariesOnce(null) }
         IjkMediaPlayer().apply {
             val hard = DecodePolicy.isHard(decodeMode)
@@ -251,7 +268,7 @@ private fun IjkView(
             setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "start-on-prepared", 1L)
             setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "reconnect", 1L)
             setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "timeout", 8_000_000L)
-            setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "user_agent", "fnStream-TV/1.0.2")
+            setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "user_agent", headers["User-Agent"] ?: "fnStream-TV/1.0.2")
             setOption(IjkMediaPlayer.OPT_CATEGORY_CODEC, "skip_loop_filter", if (hard) 48L else softOpts.ijkSkipLoopFilter)
         }
     }
@@ -264,6 +281,7 @@ private fun IjkView(
             player.setSpeed(speed)
             player.start()
             onPlaying(true)
+            controller.refreshTracks()
             controller.decoder =
                 if (player.videoDecoder == IjkMediaPlayer.FFP_PROPV_DECODER_MEDIACODEC) {
                     "IJK MediaCodec（硬解）"
@@ -299,6 +317,52 @@ private fun IjkView(
             runCatching { player.seekTo((sec * 1000).toLong()) }
         }
         controller.setSpeed = { runCatching { player.setSpeed(it) } }
+        // IJK 轨道（1.0.13）：getTrackInfo 列音轨/字幕，
+        // selectTrack/deselectTrack 切换（字幕 -1=关闭）
+        controller.refreshTracks = {
+            controller.tracks = runCatching {
+                val infos = player.trackInfo ?: emptyArray()
+                val selectedAudio = runCatching {
+                    player.getSelectedTrack(
+                        tv.danmaku.ijk.media.player.misc.ITrackInfo
+                            .MEDIA_TRACK_TYPE_AUDIO
+                    )
+                }.getOrDefault(-1)
+                val selectedSub = runCatching {
+                    player.getSelectedTrack(
+                        tv.danmaku.ijk.media.player.misc.ITrackInfo
+                            .MEDIA_TRACK_TYPE_SUBTITLE
+                    )
+                }.getOrDefault(-1)
+                infos.mapIndexedNotNull { index, info ->
+                    app.fnstream.mobile.core.NativeTracks.fromIjk(
+                        index = index,
+                        type = info.trackType,
+                        lang = info.language.orEmpty(),
+                        infoInline = runCatching {
+                            info.infoInline.orEmpty()
+                        }.getOrDefault(""),
+                        selected = index == selectedAudio ||
+                            index == selectedSub,
+                    )
+                }
+            }.getOrDefault(emptyList())
+        }
+        controller.selectTrack = { kind, id ->
+            runCatching {
+                if (id < 0) {
+                    // 关闭字幕：取消当前字幕轨
+                    val cur = player.getSelectedTrack(
+                        tv.danmaku.ijk.media.player.misc.ITrackInfo
+                            .MEDIA_TRACK_TYPE_SUBTITLE
+                    )
+                    if (cur >= 0) player.deselectTrack(cur)
+                } else {
+                    player.selectTrack(id)
+                }
+            }
+            controller.refreshTracks()
+        }
         try {
             onBuffering(true)
             if (headers.isEmpty()) {
@@ -313,6 +377,9 @@ private fun IjkView(
         onDispose {
             controller.play = {}; controller.pause = {}
             controller.seekToSec = {}; controller.setSpeed = {}
+            controller.refreshTracks = {}
+            controller.selectTrack = { _, _ -> }
+            controller.tracks = emptyList()
             if (!released) {
                 released = true
                 runCatching { player.stop() }
@@ -355,19 +422,25 @@ private fun MpvView(
     forceFitPortrait: Boolean = false,
     onVideoSize: (Int, Int) -> Unit = { _, _ -> },
 ) {
-    val mpv = remember(url, decodeMode) {
+    val mpv = remember(url, decodeMode, headers) {
         MPVLib.create(context.applicationContext)?.apply {
             setOptionString("config", "no")
             // 1.0.2 4K解码加强（参考 WebHomeTV 多内核/硬解思路自研）：
             // gpu-next/vulkan 设置真套用；hwdec 用 mediacodec 直出
             // Surface（旧 mediacodec-copy 每帧回拷 CPU，真4K 易卡顿
             // 抢音频）；大缓存抗高码率抖动。
-            val gpuNext = PlaybackPrefs.gpuNext(context)
-            val vulkan = PlaybackPrefs.vulkan(context)
-            setOptionString("vo", if (gpuNext) "gpu-next" else "gpu")
-            setOptionString(
-                "gpu-api", if (vulkan) "vulkan" else "opengl",
-            )
+            // 1.0.13 MPV 后端档位：自动沿用旧 gpu-next/vulkan
+            // 开关，兼容/性能Vulkan/画质gpu-next+Vulkan 显式覆盖
+            val backend = app.fnstream.mobile.core.MpvBackendPolicy
+                .resolve(
+                    PlaybackPrefs.mpvBackendTier(context),
+                    PlaybackPrefs.gpuNext(context),
+                    PlaybackPrefs.vulkan(context),
+                )
+            val gpuNext = backend.gpuNext
+            val vulkan = backend.vulkan
+            setOptionString("vo", backend.vo)
+            setOptionString("gpu-api", backend.gpuApi)
             setOptionString("gpu-context", "android")
             // 1.0.11 真4K：先探测本机硬解上限，不支持 3840×2160
             // 时 mediacodec-copy 回拷+降分辨率滤镜，避开直出
@@ -447,10 +520,15 @@ private fun MpvView(
                 setOptionString("video-aspect-override", "no")
             }
             if (headers.isNotEmpty()) {
+                // 逐线头全带上（Origin/自定义头），值内逗号转义
                 setOptionString(
                     "http-header-fields",
-                    headers.entries.joinToString(",") { "${it.key}: ${it.value}" },
+                    app.fnstream.mobile.core.LineHeaders
+                        .mpvHeaderFields(headers),
                 )
+                headers["User-Agent"]?.let {
+                    setOptionString("user-agent", it)
+                }
             }
             init()
         }
@@ -490,9 +568,15 @@ private fun MpvView(
                             )
                         }
                         mpv.setPropertyDouble("speed", speed.toDouble())
+                        // 1.0.14：尺寸同步进 controller，OSD/首帧判定
+                        // 以此为准（旧版只回调 onVideoSize，直播未接，
+                        // 切台残留上一台分辨率误导判定）
+                        controller.videoWidth =
+                            mpv.getPropertyInt("width") ?: 0
+                        controller.videoHeight =
+                            mpv.getPropertyInt("height") ?: 0
                         onVideoSize(
-                            mpv.getPropertyInt("width") ?: 0,
-                            mpv.getPropertyInt("height") ?: 0,
+                            controller.videoWidth, controller.videoHeight,
                         )
                         controller.decoder =
                             "MPV hwdec=" +
@@ -503,6 +587,22 @@ private fun MpvView(
                                     ?: "未知") +
                                 " aid=" +
                                 (mpv.getPropertyString("aid") ?: "无")
+                        controller.refreshTracks()
+                        // 运行时版本实读（升级评估明示，不假装已升）
+                        controller.mpvVersion =
+                            mpv.getPropertyString("mpv-version")
+                                .orEmpty()
+                        controller.ffmpegVersion =
+                            mpv.getPropertyString("ffmpeg-version")
+                                .orEmpty()
+                        Diag.log(
+                            "mpv",
+                            app.fnstream.mobile.core.MpvBackendPolicy
+                                .versionSummary(
+                                    controller.mpvVersion,
+                                    controller.ffmpegVersion,
+                                ),
+                        )
                     }
                     MPVLib.MpvEvent.MPV_EVENT_END_FILE -> onEnded()
                     MPVLib.MpvEvent.MPV_EVENT_VIDEO_RECONFIG -> {
@@ -510,6 +610,11 @@ private fun MpvView(
                             mpv.getPropertyInt("width") ?: 0
                         controller.videoHeight =
                             mpv.getPropertyInt("height") ?: 0
+                        // hwdec 可能在加载后才定型/翻转，同步回读
+                        controller.decoder =
+                            "MPV hwdec=" +
+                                (mpv.getPropertyString("hwdec-current")
+                                    ?: "no")
                         onVideoSize(
                             controller.videoWidth, controller.videoHeight,
                         )
@@ -545,6 +650,51 @@ private fun MpvView(
                 mpv.setPropertyDouble("speed", it.toDouble())
             }
         }
+        // MPV 轨道（1.0.13）：track-list 属性列音轨/字幕/视轨，
+        // aid/sid/vid 属性切换（字幕 -1=关闭 sid=no）
+        controller.refreshTracks = {
+            if (!destroyed) {
+                controller.tracks = runCatching {
+                    val count = mpv.getPropertyInt("track-list/count")
+                        ?: 0
+                    (0 until count).mapNotNull { i ->
+                        val prefix = "track-list/$i"
+                        app.fnstream.mobile.core.NativeTracks.fromMpv(
+                            id = mpv.getPropertyInt("$prefix/id") ?: i,
+                            type = mpv.getPropertyString(
+                                "$prefix/type"
+                            ).orEmpty(),
+                            title = mpv.getPropertyString(
+                                "$prefix/title"
+                            ).orEmpty(),
+                            lang = mpv.getPropertyString(
+                                "$prefix/lang"
+                            ).orEmpty(),
+                            codec = mpv.getPropertyString(
+                                "$prefix/codec"
+                            ).orEmpty(),
+                            selected = mpv.getPropertyBoolean(
+                                "$prefix/selected"
+                            ) ?: false,
+                        )
+                    }
+                }.getOrDefault(emptyList())
+            }
+        }
+        controller.selectTrack = { kind, id ->
+            if (!destroyed) {
+                runCatching {
+                    val prop = app.fnstream.mobile.core.NativeTracks
+                        .mpvSelectProperty(kind)
+                    if (id < 0) {
+                        mpv.setPropertyString(prop, "no")
+                    } else {
+                        mpv.setPropertyInt(prop, id)
+                    }
+                }
+                controller.refreshTracks()
+            }
+        }
         onBuffering(true)
         mpv.attachSurface(surface)
         mpv.command(arrayOf("loadfile", url))
@@ -552,6 +702,9 @@ private fun MpvView(
             destroyed = true
             controller.play = {}; controller.pause = {}
             controller.seekToSec = {}; controller.setSpeed = {}
+            controller.refreshTracks = {}
+            controller.selectTrack = { _, _ -> }
+            controller.tracks = emptyList()
             runCatching { mpv.removeObserver(observer) }
             runCatching { mpv.detachSurface() }
             runCatching { mpv.destroy() }

@@ -156,6 +156,17 @@ object DecodePolicy {
         records: List<PathRecord>, key: String,
     ): List<PathRecord> = records.filter { it.key != key }
 
+    /**
+     * 1.0.14：引擎真实出画即清该引擎全部学习记录。失败时分辨率
+     * 常未知（黑屏无尺寸）、成功时才有实际尺寸，逐键清会漏掉
+     * unknown 桶的旧记录继续误排除；出画证明引擎可用，整引擎清。
+     */
+    fun recordSuccessEngine(
+        records: List<PathRecord>, engineLabel: String,
+    ): List<PathRecord> = records.filterNot {
+        it.key.startsWith(engineLabel.lowercase() + "|")
+    }
+
     fun encodeRecords(records: List<PathRecord>): String =
         records.joinToString(";") {
             "${it.key},${it.consecutiveFailures},${it.updatedMs}"

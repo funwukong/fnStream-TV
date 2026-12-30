@@ -113,7 +113,7 @@ fun PlayerScreen(
     var buffering by remember { mutableStateOf(initialSession == null) }
     var positionSec by remember { mutableDoubleStateOf(if (initialPositionSec > 0) initialPositionSec else 0.0) }
     var durationSec by remember { mutableDoubleStateOf(0.0) }
-    var speed by remember { mutableStateOf(1.0f) }
+    var speed by remember { mutableStateOf(PlaybackPrefs.playSpeed(context)) }
     var showEpisodes by remember { mutableStateOf(false) }
     var showLines by remember { mutableStateOf(false) }
     var showSpeed by remember { mutableStateOf(false) }
@@ -172,6 +172,11 @@ fun PlayerScreen(
         }
     }
     var showInfo by remember { mutableStateOf(false) }
+    // DV 路径同会话回退一次（1.0.13）
+    val dvFallback = remember {
+        app.fnstream.mobile.core.DvSessionFallback()
+    }
+    var dvPathText by remember { mutableStateOf("") }
     var videoWidth by remember { mutableIntStateOf(0) }
     var videoHeight by remember { mutableIntStateOf(0) }
     var episodeBanner by remember { mutableStateOf("") }
@@ -224,7 +229,14 @@ fun PlayerScreen(
 
     val createdPlayer = remember(decodeMode, safeMode) {
         val dataSourceFactory = OkHttpDataSource.Factory(
-            api.playerClient(session)
+            api.playerClient(session).newBuilder()
+                // HLS 广告拦截（EXO）：开关现读，加密清单不拦
+                .addInterceptor(
+                    HlsAdInterceptor {
+                        PlaybackPrefs.hlsAdBlock(context)
+                    }
+                )
+                .build()
         ).setUserAgent(PlaybackPrefs.userAgent(context))
         ExoPlayer.Builder(
             context,
@@ -330,6 +342,9 @@ fun PlayerScreen(
         if (guid != currentGuid) {
             triedEngines = emptySet()
             manualEngineSwitch = false
+            // 换集 DV 路径重新判定（同集换源/回退不重置）
+            dvFallback.begin(app.fnstream.mobile.core.DvPath.NOT_DV)
+            dvPathText = ""
         }
         loadStartedAt = System.currentTimeMillis()
         ttffStartedAt = loadStartedAt
@@ -348,12 +363,14 @@ fun PlayerScreen(
             playSession = ps
             currentGuid = guid
             if (ps.title.isNotEmpty()) currentTitle = ps.title
-            val startSec = when {
-                keepPosition >= 0 -> keepPosition
-                ps.resumeSec > 5 && (ps.durationSec <= 0 ||
-                    ps.resumeSec < ps.durationSec - 15) -> ps.resumeSec
-                else -> 0.0
-            }
+            // 换源保持进度/换集用续播点，起播点统一判定（1.0.13）
+            val startSec = app.fnstream.mobile.core
+                .PlaybackContinuity.resolveStartSec(
+                    keepPosition = keepPosition,
+                    resumeSec = ps.resumeSec,
+                    durationSec = ps.durationSec,
+                    skipIntroSec = 0,
+                )
             val builder = ExoMediaItem.Builder().setUri(ps.streamUrl)
             if (ps.wrapper.equals("HLS", true) ||
                 ps.streamUrl.contains(".m3u8") ||
@@ -367,9 +384,17 @@ fun PlayerScreen(
                 skipIntroSec,
                 ps.durationSec,
             )
-            val effectiveStart = if (startSec < effectiveSkipIntro) {
-                effectiveSkipIntro.toDouble()
-            } else startSec
+            // 跳片头只在全新起播生效，换源保持进度不再二次跳
+            val effectiveStart = if (startSec == 0.0) {
+                app.fnstream.mobile.core.PlaybackContinuity
+                    .resolveStartSec(
+                        keepPosition = -1.0, resumeSec = 0.0,
+                        durationSec = ps.durationSec,
+                        skipIntroSec = effectiveSkipIntro,
+                    )
+            } else {
+                startSec
+            }
             if (playEngine == PlayEngine.EXO) {
                 player.setMediaItem(
                     builder.build(), (effectiveStart * 1000).toLong(),
@@ -523,9 +548,64 @@ fun PlayerScreen(
                 }
             }
 
+            override fun onTracksChanged(
+                tracks: androidx.media3.common.Tracks,
+            ) {
+                // DV 路径判定（1.0.13）：整次只选一条路径
+                var profile = 0
+                for (group in tracks.groups) {
+                    if (group.type != C.TRACK_TYPE_VIDEO) continue
+                    for (i in 0 until group.length) {
+                        val fmt = group.getTrackFormat(i)
+                        val p = app.fnstream.mobile.core
+                            .DolbyVisionPolicy.profileOfCodecs(fmt.codecs)
+                        if (p > 0) profile = p
+                        if (app.fnstream.mobile.core.DolbyVisionPolicy
+                                .isDolbyVisionMime(fmt.sampleMimeType) &&
+                            profile == 0
+                        ) {
+                            profile = 8
+                        }
+                    }
+                }
+                if (profile > 0 && dvFallback.current ==
+                    app.fnstream.mobile.core.DvPath.NOT_DV
+                ) {
+                    val cap = DolbyVisionProbe.capability(context)
+                    val path = app.fnstream.mobile.core
+                        .DolbyVisionPolicy.decide(profile, cap)
+                    dvFallback.begin(path)
+                    dvPathText = app.fnstream.mobile.core
+                        .DolbyVisionPolicy.describe(profile, cap)
+                    Diag.log("dv", dvPathText)
+                    app.fnstream.mobile.core.DolbyVisionPolicy
+                        .preferredVideoMime(path)?.let { mime ->
+                            player.trackSelectionParameters =
+                                player.trackSelectionParameters
+                                    .buildUpon()
+                                    .setPreferredVideoMimeType(mime)
+                                    .build()
+                        }
+                }
+            }
+
             override fun onPlayerError(e: PlaybackException) {
                 buffering = false
                 Diag.log("player", "ExoPlayer 错误 ${e.errorCodeName}")
+                // DV 原生/转换失败：同会话回退 HDR10 基底层一次，
+                // 保持进度倍速重载，不循环
+                if (dvFallback.onFailure() != null) {
+                    dvPathText = "杜比视界原生失败，已回退 HDR10 基底层（同会话一次）"
+                    stallHint = dvPathText
+                    player.trackSelectionParameters =
+                        player.trackSelectionParameters.buildUpon()
+                            .setPreferredVideoMimeType(MimeTypes.VIDEO_H265)
+                            .build()
+                    scope.launch {
+                        load(currentGuid, keepPosition = positionSec)
+                    }
+                    return
+                }
                 // 修 bug「坏清单偶发报错」：取流接口全 200 但清单偶发
                 // 非法（竞速占位/上游抖动），自动重新取流重试一次，
                 // 再失败才给可懂提示，不让用户手动点。
@@ -728,6 +808,14 @@ fun PlayerScreen(
     }
 
     val playFocus = remember { FocusRequester() }
+    // 菜单按钮稳定 ID 注册表（1.0.13 焦点恢复）：弹层/选集
+    // 关闭回打开它的原按钮，不再一律落倍速钮
+    val menuFocus = remember {
+        mutableMapOf<String, FocusRequester>()
+    }
+    var lastMenuFocusId by remember { mutableStateOf("") }
+    fun menuRequester(id: String): FocusRequester =
+        menuFocus.getOrPut(id) { FocusRequester() }
     val seekFocus = remember { FocusRequester() }
     val rootFocus = remember { FocusRequester() }
     val errorFocus = remember { FocusRequester() }
@@ -779,8 +867,19 @@ fun PlayerScreen(
         if (anySheet) return@LaunchedEffect
         if (controlsVisible) {
             runCatching {
-                if (scrubTargetSec != null) seekFocus.requestFocus()
-                else playFocus.requestFocus()
+                if (scrubTargetSec != null) {
+                    seekFocus.requestFocus()
+                } else {
+                    // 回原菜单按钮（稳定 ID），无记录回倍速钮
+                    val target = app.fnstream.mobile.core
+                        .FocusRestorePolicy.pickRestore(
+                            lastMenuFocusId,
+                            menuFocus.keys.toList(),
+                            fallbackId = "menu:speed",
+                        )
+                    (target?.let { menuFocus[it] } ?: playFocus)
+                        .requestFocus()
+                }
             }
             if (isPlaying && error.isEmpty() && scrubTargetSec == null) {
                 delay(6000)
@@ -1128,6 +1227,29 @@ fun PlayerScreen(
                             " · 丢帧 $dropped",
                         color = TextMain,
                     )
+                    if (dvPathText.isNotEmpty()) {
+                        Text(dvPathText, color = TextMain)
+                    }
+                    Text(
+                        "HLS 广告拦截：" +
+                            if (PlaybackPrefs.hlsAdBlock(context)) {
+                                "开 · " + app.fnstream.mobile.core
+                                    .HlsAdStats.summary()
+                            } else {
+                                "关"
+                            },
+                        color = TextMain,
+                    )
+                    if (playEngine == PlayEngine.MPV) {
+                        Text(
+                            app.fnstream.mobile.core.MpvBackendPolicy
+                                .versionSummary(
+                                    nativeController.mpvVersion,
+                                    nativeController.ffmpegVersion,
+                                ),
+                            color = TextMain,
+                        )
+                    }
                     Text(
                         "长按 OK 或菜单键关闭",
                         color = TextSub,
@@ -1247,12 +1369,24 @@ fun PlayerScreen(
                     ) {
                         if (episodes.isNotEmpty()) {
                             item {
-                                TvButton("选集", onClick = { showEpisodes = true })
+                                TvButton(
+                                    "选集",
+                                    onClick = { showEpisodes = true },
+                                    focusRequester = menuRequester("menu:episodes"),
+                                    focusId = "menu:episodes",
+                                    onFocused = { lastMenuFocusId = it },
+                                )
                             }
                         }
                         if ((playSession?.lines?.size ?: 0) > 1) {
                             item {
-                                TvButton("线路", onClick = { showLines = true })
+                                TvButton(
+                                    "线路",
+                                    onClick = { showLines = true },
+                                    focusRequester = menuRequester("menu:lines"),
+                                    focusId = "menu:lines",
+                                    onFocused = { lastMenuFocusId = it },
+                                )
                             }
                         }
                         item {
@@ -1260,20 +1394,43 @@ fun PlayerScreen(
                                 "倍速 ${speed}x",
                                 onClick = { showSpeed = true },
                                 focusRequester = playFocus,
+                                focusId = "menu:speed",
+                                onFocused = {
+                                    lastMenuFocusId = it
+                                    menuFocus[it] = playFocus
+                                },
                             )
                         }
                         item {
-                            TvButton("字幕", onClick = {
-                                trackFilter = 1; showTracks = true
-                            })
+                            TvButton(
+                                "字幕",
+                                onClick = {
+                                    trackFilter = 1; showTracks = true
+                                },
+                                focusRequester = menuRequester("menu:subtitle"),
+                                focusId = "menu:subtitle",
+                                onFocused = { lastMenuFocusId = it },
+                            )
                         }
                         item {
-                            TvButton("音轨", onClick = {
-                                trackFilter = 2; showTracks = true
-                            })
+                            TvButton(
+                                "音轨",
+                                onClick = {
+                                    trackFilter = 2; showTracks = true
+                                },
+                                focusRequester = menuRequester("menu:audio"),
+                                focusId = "menu:audio",
+                                onFocused = { lastMenuFocusId = it },
+                            )
                         }
                         item {
-                            TvButton("跳过片尾", onClick = { showSkip = true })
+                            TvButton(
+                                "跳过片尾",
+                                onClick = { showSkip = true },
+                                focusRequester = menuRequester("menu:skip"),
+                                focusId = "menu:skip",
+                                onFocused = { lastMenuFocusId = it },
+                            )
                         }
                         item {
                             TvButton(
@@ -1415,6 +1572,7 @@ fun PlayerScreen(
                         selected = value == speed,
                         onClick = {
                             speed = value
+                            PlaybackPrefs.savePlaySpeed(context, value)
                             if (playEngine == PlayEngine.EXO) {
                                 player.setPlaybackSpeed(value)
                             } else {
@@ -1441,22 +1599,58 @@ fun PlayerScreen(
             } else {
                 emptyList()
             }
-            var any = false
+            // 原生引擎轨道（1.0.13）：MPV track-list/IJK getTrackInfo
+            if (playEngine != PlayEngine.EXO) {
+                LaunchedEffect(Unit) { nativeController.refreshTracks() }
+            }
+            val nativeKind = if (trackFilter == 2) {
+                app.fnstream.mobile.core.NativeTrackKind.AUDIO
+            } else {
+                app.fnstream.mobile.core.NativeTrackKind.SUBTITLE
+            }
+            val nativeTracks = if (playEngine == PlayEngine.EXO) {
+                emptyList()
+            } else {
+                app.fnstream.mobile.core.NativeTracks.filter(
+                    nativeController.tracks, nativeKind,
+                )
+            }
+            var any = nativeTracks.isNotEmpty()
             var firstRow = true
             Column {
                 if (trackFilter != 2) {
                     TvRow(
                         text = "关闭字幕",
                         onClick = {
-                            player.trackSelectionParameters =
-                                player.trackSelectionParameters.buildUpon()
-                                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                                    .build()
+                            if (playEngine == PlayEngine.EXO) {
+                                player.trackSelectionParameters =
+                                    player.trackSelectionParameters.buildUpon()
+                                        .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                                        .build()
+                            } else {
+                                nativeController.selectTrack(nativeKind, -1)
+                            }
                             showTracks = false
                         },
                         focusRequester = firstFocus,
                     )
                     firstRow = false
+                }
+                nativeTracks.forEach { track ->
+                    val isFirst = firstRow
+                    firstRow = false
+                    TvRow(
+                        text = track.displayLabel(),
+                        selected = track.selected,
+                        onClick = {
+                            nativeController.selectTrack(
+                                nativeKind, track.id,
+                            )
+                            stallHint = "已切换" + track.displayLabel()
+                            showTracks = false
+                        },
+                        focusRequester = if (isFirst) firstFocus else null,
+                    )
                 }
                 groups.forEach { group ->
                     val type = group.type
@@ -1495,7 +1689,12 @@ fun PlayerScreen(
                 if (!any) {
                     Text(
                         if (playEngine != PlayEngine.EXO) {
-                            "${playEngine.label} 引擎暂不支持在此切换轨道，切回 EXO 可选轨"
+                            "${playEngine.label} 未列出可选" +
+                                if (trackFilter == 2) {
+                                    "音轨（流未就绪或该流无多音轨）"
+                                } else {
+                                    "字幕（流未就绪或该流无字幕轨）"
+                                }
                         } else if (trackFilter == 2) {
                             "当前线路没有可选音轨"
                         } else {

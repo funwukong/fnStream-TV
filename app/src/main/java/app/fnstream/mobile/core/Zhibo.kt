@@ -74,6 +74,19 @@ object ZhiboParser {
                 ) {
                     continue
                 }
+                // fpk 逐线头：headers 对象/origin 字段若有随线带上
+                val lineHeaders = LinkedHashMap<String, String>()
+                line.optJSONObject("headers")?.let { obj ->
+                    val keys = obj.keys()
+                    while (keys.hasNext()) {
+                        val k = keys.next()
+                        val v = obj.optString(k).trim()
+                        if (v.isNotEmpty()) lineHeaders[k] = v
+                    }
+                }
+                val origin = line.optString("origin").trim()
+                if (origin.isNotEmpty()) lineHeaders["Origin"] = origin
+                val cleanHeaders = LineHeaders.sanitize(lineHeaders)
                 out += IptvChannel(
                     name = name,
                     url = url,
@@ -81,8 +94,14 @@ object ZhiboParser {
                     logo = logo,
                     tvgId = ch.optString("id"),
                     source = "fpk",
-                    ua = line.optString("ua").trim(),
-                    referer = line.optString("referer").trim(),
+                    ua = line.optString("ua").trim()
+                        .ifEmpty { cleanHeaders["User-Agent"].orEmpty() },
+                    referer = line.optString("referer").trim()
+                        .ifEmpty { cleanHeaders["Referer"].orEmpty() },
+                    headers = cleanHeaders,
+                    format = LineHeaders.normalizeFormat(
+                        line.optString("format").trim()
+                    ),
                     epgNow = ch.optString("epg_now").trim(),
                     epgNext = ch.optString("epg_next").trim(),
                 )

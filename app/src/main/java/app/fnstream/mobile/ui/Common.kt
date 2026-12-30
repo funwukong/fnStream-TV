@@ -111,21 +111,105 @@ fun paletteOf(theme: app.fnstream.mobile.core.TvTheme): TvPalette =
             glow1 = Color(0xFF18C97E), glow2 = Color(0xFF12B5D6),
             light = false, glass = true,
         )
+        app.fnstream.mobile.core.TvTheme.CUSTOM -> {
+            // 自定义主题色派生整套调色板（全表面收口）
+            val d = app.fnstream.mobile.core.CustomTheme.derive(
+                ThemeState.customColorArgb
+            )
+            TvPalette(
+                bg = Color(d.bg), surface = Color(d.surface).copy(alpha = 0.55f),
+                border = Color(d.accent).copy(alpha = 0.35f),
+                accent = Color(d.accent),
+                textMain = Color.White, textSub = Color(0xFFB8C2CC),
+                focusBg = Color(d.focusBg), focusFg = Color(d.focusFg),
+                focusBorder = Color.White,
+                selectedBg = Color(d.selectedBg),
+                selectedFg = Color(d.selectedFg),
+                chipBg = Color(d.surface).copy(alpha = 0.55f),
+                sheetBg = Color(d.sheetBg).copy(alpha = 0.96f),
+                cardTitleBg = Color(d.bg).copy(alpha = 0.85f),
+                cardTitleFocused = Color(d.cardTitleFocused).copy(alpha = 0.9f),
+                glow1 = Color(d.glow1), glow2 = Color(d.glow2),
+                light = false,
+            )
+        }
     }
 
 /** 主题状态（1.0.7，1.0.8 恢复）：全局 mutableState，设置页切换即
  *  全表面重组；init 读持久化，set 切换并持久化。 */
 object ThemeState {
     var theme by mutableStateOf(app.fnstream.mobile.core.TvTheme.CINEMA)
+    /** 自定义主题色（ARGB），CUSTOM 主题派生调色板用。 */
+    var customColorArgb by mutableStateOf(
+        app.fnstream.mobile.core.CustomTheme.parseColorCode(
+            app.fnstream.mobile.core.CustomTheme.DEFAULT_COLOR_HEX
+        ) ?: 0xFF1D6FD1L
+    )
+    var wallpaper by mutableStateOf(
+        app.fnstream.mobile.core.Wallpaper.NONE
+    )
+    var wallpaperUrl by mutableStateOf("")
     val palette: TvPalette get() = paletteOf(theme)
 
     fun init(context: android.content.Context) {
         theme = app.fnstream.mobile.core.UiThemePrefs.load(context)
+        customColorArgb = app.fnstream.mobile.core.CustomTheme
+            .parseColorCode(
+                app.fnstream.mobile.core.UiThemePrefs
+                    .customColorHex(context)
+            ) ?: customColorArgb
+        wallpaper = app.fnstream.mobile.core.UiThemePrefs
+            .wallpaper(context)
+        wallpaperUrl = app.fnstream.mobile.core.UiThemePrefs
+            .wallpaperUrl(context)
     }
 
     fun set(context: android.content.Context, next: app.fnstream.mobile.core.TvTheme) {
         theme = next
         app.fnstream.mobile.core.UiThemePrefs.save(context, next)
+    }
+
+    /** 保存自定义色并切到自定义主题；代码非法返回 false 不切换。 */
+    fun setCustomColor(
+        context: android.content.Context, hex: String,
+    ): Boolean {
+        val argb = app.fnstream.mobile.core.CustomTheme
+            .parseColorCode(hex) ?: return false
+        if (!app.fnstream.mobile.core.UiThemePrefs
+                .saveCustomColorHex(context, hex)
+        ) {
+            return false
+        }
+        customColorArgb = argb
+        set(context, app.fnstream.mobile.core.TvTheme.CUSTOM)
+        return true
+    }
+
+    fun setWallpaper(
+        context: android.content.Context,
+        next: app.fnstream.mobile.core.Wallpaper,
+    ) {
+        wallpaper = next
+        app.fnstream.mobile.core.UiThemePrefs
+            .saveWallpaper(context, next)
+    }
+
+    fun setWallpaperUrl(
+        context: android.content.Context, url: String,
+    ): Boolean {
+        if (!app.fnstream.mobile.core.UiThemePrefs
+                .saveWallpaperUrl(context, url)
+        ) {
+            return false
+        }
+        wallpaperUrl = url.trim()
+        if (wallpaperUrl.isNotEmpty()) {
+            setWallpaper(
+                context,
+                app.fnstream.mobile.core.Wallpaper.CUSTOM_URL,
+            )
+        }
+        return true
     }
 }
 
@@ -260,6 +344,9 @@ fun TvButton(
     big: Boolean = false,
     focusRequester: androidx.compose.ui.focus.FocusRequester? = null,
     icon: Int? = null,
+    // 稳定焦点 ID（1.0.13 焦点恢复）：聚焦时回报，供弹窗关闭回原位
+    focusId: String = "",
+    onFocused: (String) -> Unit = {},
 ) {
     var focused by remember { mutableStateOf(false) }
     val p = ThemeState.palette
@@ -303,7 +390,7 @@ fun TvButton(
                 else if (p.glass) Color(0x99FFFFFF) else p.border,
                 shape,
             )
-            .onFocusChanged { focused = it.isFocused }
+            .onFocusChanged { focused = it.isFocused; if (it.isFocused && focusId.isNotEmpty()) onFocused(focusId) }
             .then(
                 if (focusRequester != null) {
                     Modifier.focusRequester(focusRequester)
@@ -355,6 +442,8 @@ fun TvChip(
     modifier: Modifier = Modifier,
     focusRequester: androidx.compose.ui.focus.FocusRequester? = null,
     big: Boolean = false,
+    focusId: String = "",
+    onFocused: (String) -> Unit = {},
 ) {
     var focused by remember { mutableStateOf(false) }
     val p = ThemeState.palette
@@ -386,7 +475,7 @@ fun TvChip(
                 else if (p.glass) Color(0x99FFFFFF) else p.border,
                 shape,
             )
-            .onFocusChanged { focused = it.isFocused }
+            .onFocusChanged { focused = it.isFocused; if (it.isFocused && focusId.isNotEmpty()) onFocused(focusId) }
             .then(
                 if (focusRequester != null) {
                     Modifier.focusRequester(focusRequester)
@@ -427,6 +516,8 @@ fun TvRow(
     sub: String = "",
     selected: Boolean = false,
     focusRequester: androidx.compose.ui.focus.FocusRequester? = null,
+    focusId: String = "",
+    onFocused: (String) -> Unit = {},
 ) {
     var focused by remember { mutableStateOf(false) }
     val p = ThemeState.palette
@@ -442,7 +533,7 @@ fun TvRow(
                 if (focused) p.focusBorder else Color.Transparent,
                 shape,
             )
-            .onFocusChanged { focused = it.isFocused }
+            .onFocusChanged { focused = it.isFocused; if (it.isFocused && focusId.isNotEmpty()) onFocused(focusId) }
             .then(
                 if (focusRequester != null) {
                     Modifier.focusRequester(focusRequester)
@@ -516,6 +607,9 @@ object FocusMemory {
     var vodGuid: String = ""
     var searchGuid: String = ""
     var favoritesGuid: String = ""
+    /** 详情页最后聚焦的动态按钮稳定 ID（从播放返回回原位）。 */
+    var detailGuid: String = ""
+    var detailFocusId: String = ""
 }
 
 /** 海报请求：按卡宽解码（宽*2 高*3），round 区分重试轮次缓存键。 */
@@ -559,11 +653,58 @@ fun PreloadPosters(
     }
 }
 
-/** 全屏背景：主题底色+双色光晕渐变，玻璃面在其上透出层次。 */
+/** 壁纸预置渐变（1.0.13）：深空/极光/落日/墨绿，全表面背景。 */
+fun wallpaperBrush(
+    wallpaper: app.fnstream.mobile.core.Wallpaper,
+): androidx.compose.ui.graphics.Brush? = when (wallpaper) {
+    app.fnstream.mobile.core.Wallpaper.DEEP_SPACE ->
+        androidx.compose.ui.graphics.Brush.verticalGradient(
+            listOf(Color(0xFF050914), Color(0xFF101E3C), Color(0xFF050914))
+        )
+    app.fnstream.mobile.core.Wallpaper.AURORA ->
+        androidx.compose.ui.graphics.Brush.verticalGradient(
+            listOf(Color(0xFF02120E), Color(0xFF0B3D2E), Color(0xFF123A5C))
+        )
+    app.fnstream.mobile.core.Wallpaper.SUNSET ->
+        androidx.compose.ui.graphics.Brush.verticalGradient(
+            listOf(Color(0xFF1A0B14), Color(0xFF4A1530), Color(0xFF7A2E1D))
+        )
+    app.fnstream.mobile.core.Wallpaper.INK_GREEN ->
+        androidx.compose.ui.graphics.Brush.verticalGradient(
+            listOf(Color(0xFF04120C), Color(0xFF0E2E20), Color(0xFF04120C))
+        )
+    // 暖墨黑（MonkTV tv-tour 思路）：近黑暖灰底，海报与白字跳出
+    app.fnstream.mobile.core.Wallpaper.MONK_INK ->
+        androidx.compose.ui.graphics.Brush.verticalGradient(
+            listOf(Color(0xFF17130D), Color(0xFF100D09), Color(0xFF0A0806))
+        )
+    else -> null
+}
+
+/** 全屏背景：主题底色+壁纸层+双色光晕，玻璃面在其上透出层次。 */
 @Composable
 fun GlassBackground(content: @Composable () -> Unit) {
     val p = ThemeState.palette
     Box(Modifier.fillMaxSize().background(p.bg)) {
+        // 壁纸层：预置渐变或自定义图片（加暗罩保文字可读）
+        val brush = wallpaperBrush(ThemeState.wallpaper)
+        if (brush != null) {
+            Box(Modifier.fillMaxSize().background(brush))
+        } else if (ThemeState.wallpaper ==
+            app.fnstream.mobile.core.Wallpaper.CUSTOM_URL &&
+            ThemeState.wallpaperUrl.isNotEmpty()
+        ) {
+            AsyncImage(
+                model = ThemeState.wallpaperUrl,
+                contentDescription = "壁纸",
+                contentScale = ContentScale.Crop,
+                modifier = Modifier.fillMaxSize(),
+            )
+            Box(
+                Modifier.fillMaxSize()
+                    .background(Color(0x99000000))
+            )
+        }
         listOf(
             Triple(p.glow1, 0f, 0f),
             Triple(p.glow2, 900f, 500f),

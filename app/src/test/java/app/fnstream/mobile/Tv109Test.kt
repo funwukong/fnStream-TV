@@ -7,7 +7,8 @@ import org.junit.Test
 
 class Tv109Test {
     @Test fun onlyThreeThemes() {
-        assertEquals(3, TvTheme.entries.size)
+        // 三套内置 + 1.0.13 自定义主题色
+        assertEquals(4, TvTheme.entries.size)
         assertEquals("深蓝灰横幅推荐", TvTheme.DEEP_BLUE_GRAY.label)
         assertEquals("影院", TvTheme.CINEMA.label)
         assertEquals("Liquid Glass 液态玻璃", TvTheme.LIQUID_GLASS.label)

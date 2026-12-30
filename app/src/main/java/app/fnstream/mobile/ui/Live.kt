@@ -954,26 +954,43 @@ fun LivePlayerScreen(
     var lastPlayableEngine by remember { mutableStateOf<PlayEngine?>(null) }
     var triedEngines by remember { mutableStateOf<Set<PlayEngine>>(emptySet()) }
     var manualEngineSwitch by remember { mutableStateOf(false) }
+    // 1.0.14：4K/8K 直播自动切 EXO 硬解（不改用户引擎偏好，
+    // 离开超高清台恢复偏好引擎）；playAt 内切引擎抑制 effect 重播
+    var autoUhdExo by remember { mutableStateOf(false) }
+    var suppressEngineReplay by remember { mutableStateOf(false) }
+    var playableMarked by remember { mutableStateOf(false) }
+    val nativeController = remember { NativeController() }
+    var decoderName by remember { mutableStateOf("") }
     // 1.0.9 卡死看门狗：已试线路/进度停滞/缓冲起始/失败冷却
     var triedLines by remember { mutableStateOf<Set<Int>>(emptySet()) }
     var lastProgressAt by remember { mutableStateOf(0L) }
     var lastPositionSec by remember { mutableStateOf(-1.0) }
     var bufferingSince by remember { mutableStateOf(0L) }
     var lastFailureAt by remember { mutableStateOf(0L) }
+    fun currentUhd(): Boolean = channels.getOrNull(index)?.let {
+        app.fnstream.mobile.core.LiveEnginePolicy.isUhd(it.name, it.group)
+    } == true
+    /** 实际硬/软（解码器回读）：MPV hwdec=no 即软解，未知为 null。 */
+    fun actualHard(): Boolean? =
+        app.fnstream.mobile.core.LiveEnginePolicy.actualHard(
+            playEngine.label,
+            if (playEngine == PlayEngine.EXO) decoderName
+            else nativeController.decoder,
+        )
     fun markEnginePlayable() {
+        if (playableMarked) return
+        playableMarked = true
+        // 真实出画才算可播：清该引擎全部路径学习记录
         PlaybackPrefs.saveDecodePathRecords(
             context,
-            DecodePolicy.recordSuccess(
-                PlaybackPrefs.decodePathRecords(context),
-                DecodePolicy.pathKey(
-                    playEngine.label, "", 0, 0,
-                    DecodePolicy.isHard(decodeMode),
-                ),
+            DecodePolicy.recordSuccessEngine(
+                PlaybackPrefs.decodePathRecords(context), playEngine.label,
             ),
         )
         lastPlayableEngine = playEngine
         manualEngineSwitch = false
-        EnginePrefs.save(context, playEngine)
+        // 自动切的 EXO 不覆盖用户引擎偏好（离开 4K 台要恢复）
+        if (!autoUhdExo) EnginePrefs.save(context, playEngine)
     }
     // 测量基线：直播 TTFF（换台/切线/切引擎每次 playAt 起算）
     var ttffStartedAt by remember { mutableStateOf(0L) }
@@ -988,17 +1005,25 @@ fun LivePlayerScreen(
         hasFirstFrame = true
     }
     fun switchEngineFallback(reason: String): Boolean {
+        val uhd = currentUhd()
         val fallback = EngineFallback.next(
             playEngine, triedEngines, lastPlayableEngine,
+            preferredOrder = if (uhd) {
+                listOf(PlayEngine.EXO, PlayEngine.IJK, PlayEngine.MPV)
+            } else null,
         ) ?: return false
         triedEngines = triedEngines + playEngine
-        if (DecodePolicy.isExcluded(
-                PlaybackPrefs.decodePathRecords(context),
-                DecodePolicy.pathKey(
-                    fallback.label, "", 0, 0,
-                    DecodePolicy.isHard(decodeMode),
-                ),
-                System.currentTimeMillis(),
+        val excluded = DecodePolicy.isExcluded(
+            PlaybackPrefs.decodePathRecords(context),
+            DecodePolicy.pathKey(
+                fallback.label, "", if (uhd) 3840 else 0, 0,
+                DecodePolicy.isHard(decodeMode),
+            ),
+            System.currentTimeMillis(),
+        )
+        if (app.fnstream.mobile.core.LiveEnginePolicy.shouldSkipCandidate(
+                fallback.label, uhd, DecodePolicy.isHard(decodeMode),
+                excluded,
             )
         ) {
             Diag.log("live", "解码路径学习排除 ${fallback.label}，跳过")
@@ -1011,7 +1036,6 @@ fun LivePlayerScreen(
         playEngine = fallback
         return true
     }
-    val nativeController = remember { NativeController() }
     var nativeNonce by remember { mutableIntStateOf(0) }
     var decodeDegraded by remember { mutableStateOf(false) }
     // 1.0.12 解码借鉴：翻转一次/隧道/重缓冲/lag 纠偏状态
@@ -1030,15 +1054,27 @@ fun LivePlayerScreen(
     var lagLastActionAt by remember { mutableStateOf(0L) }
     var lagPrevSec by remember { mutableStateOf(-1.0) }
     var lagPrevAt by remember { mutableStateOf(0L) }
-    var decoderName by remember { mutableStateOf("") }
-    fun decodePathKey(engine: PlayEngine = playEngine): String =
-        DecodePolicy.pathKey(
-            engine.label, decoderName,
-            if (engine == PlayEngine.EXO) 0 else nativeController.videoWidth,
-            if (engine == PlayEngine.EXO) 0 else nativeController.videoHeight,
-            DecodePolicy.isHard(decodeMode),
+    fun decodePathKey(engine: PlayEngine = playEngine): String {
+        // 1.0.14 记账口径与排除检查一致：codec 统一空、分辨率桶
+        // 用实际尺寸（黑屏无尺寸时 4K/8K 台按 3840 桶）、硬/软用
+        // 实际回读（hwdec=no 记软解，不误排除硬解路径）
+        val actualW = if (engine == PlayEngine.EXO) 0
+            else nativeController.videoWidth
+        val w = if (actualW > 0) actualW else if (currentUhd()) 3840 else 0
+        return DecodePolicy.pathKey(
+            engine.label, "", w, 0,
+            actualHard() ?: DecodePolicy.isHard(decodeMode),
         )
-    fun recordDecodeFailure() {
+    }
+    fun recordDecodeFailure(reason: String) {
+        // 只记解码/输出类与无首帧黑屏；网络/缓冲/流结束不污染
+        // 解码路径学习，实际硬/软未知时不记（防误排除硬解）
+        val stage = DecodePolicy.classify(reason)
+        val decodeRelated = stage == DecodePolicy.ErrorStage.DECODE ||
+            stage == DecodePolicy.ErrorStage.OUTPUT ||
+            reason.contains("无首帧") || reason.contains("停滞") ||
+            reason.contains("黑屏")
+        if (!decodeRelated || actualHard() == null) return
         PlaybackPrefs.saveDecodePathRecords(
             context,
             DecodePolicy.recordFailure(
@@ -1048,6 +1084,8 @@ fun LivePlayerScreen(
         )
     }
     fun tryFlipDecode(raw: String): Boolean {
+        // 已实际软解（hwdec=no）再翻转还是软解，直接走切引擎
+        if (actualHard() == false) return false
         val stage = DecodePolicy.classify(raw)
         if (!DecodePolicy.shouldFlip(stage, flipUsed)) return false
         if (LiveOverlayPolicy.shouldDeferAutoSwitch(showChannelMenu)) {
@@ -1088,12 +1126,24 @@ fun LivePlayerScreen(
     var consecutiveFailures by remember { mutableIntStateOf(0) }
     var autoAdvanceAttempt by remember { mutableIntStateOf(0) }
     val channel = channels.getOrNull(index)
-    // 当前线路 UA/Referer（fpk 随线下发）：拦截器现读，切线即生效
+    // 当前线路逐线头（1.0.13 EXTHTTP/VLCOPT/KODIPROP/管道参数，
+    // 含 Origin/自定义头）：拦截器现读，切线即生效
     val lineHeaders = remember {
-        java.util.concurrent.atomic.AtomicReference<Pair<String, String>>(
-            "" to "",
+        java.util.concurrent.atomic.AtomicReference<Map<String, String>>(
+            emptyMap(),
         )
     }
+    // 当前线路 DRM 声明（KODIPROP license_*），会话管理器现读
+    val lineDrm = remember {
+        java.util.concurrent.atomic.AtomicReference<
+            app.fnstream.mobile.core.DrmDecl?
+        >(null)
+    }
+    // DV 路径同会话回退一次（1.0.13）
+    val dvFallback = remember {
+        app.fnstream.mobile.core.DvSessionFallback()
+    }
+    var dvPathText by remember { mutableStateOf("") }
     val player = remember(decodeMode, tunnelOn) {
         val http = OkHttpClient.Builder()
             // 1.0.9 加密/4K 分片与密钥请求限时，超时抛错走切引擎/切线，
@@ -1102,12 +1152,16 @@ fun LivePlayerScreen(
             .readTimeout(10, TimeUnit.SECONDS)
             .writeTimeout(10, TimeUnit.SECONDS)
             .addInterceptor { chain ->
-                val (ua, referer) = lineHeaders.get()
                 val builder = chain.request().newBuilder()
-                if (ua.isNotEmpty()) builder.header("User-Agent", ua)
-                if (referer.isNotEmpty()) builder.header("Referer", referer)
+                lineHeaders.get().forEach { (k, v) ->
+                    builder.header(k, v)
+                }
                 chain.proceed(builder.build())
             }
+            // HLS 广告拦截（EXO）：开关现读，加密清单不拦
+            .addInterceptor(
+                HlsAdInterceptor { PlaybackPrefs.hlsAdBlock(context) }
+            )
             .build()
         val dataSourceFactory =
             androidx.media3.datasource.okhttp.OkHttpDataSource.Factory(http)
@@ -1118,6 +1172,10 @@ fun LivePlayerScreen(
             .setMediaSourceFactory(
                 androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
                     dataSourceFactory,
+                ).setDrmSessionManagerProvider(
+                    DrmExo.sessionManagerProvider(
+                        { lineDrm.get() }, dataSourceFactory,
+                    )
                 ),
             )
             .build().apply { applyDecodeCap(context, decodeMode) }
@@ -1170,17 +1228,72 @@ fun LivePlayerScreen(
         store?.saveLastLive(ch.name, sameName.indexOf(index).coerceAtLeast(0))
         error = ""
         buffering = true
-        lineHeaders.set(ch.ua to ch.referer)
+        // 1.0.14：4K/8K 直播优先 EXO 硬解（用户选软解时尊重软解；
+        // 手动切过引擎的本台不抢，换台后重新按此口径）。
+        // 离开超高清台恢复用户偏好引擎，不把自动选择写进偏好。
+        if (!isReconnect) {
+            val uhd = app.fnstream.mobile.core.LiveEnginePolicy
+                .isUhd(ch.name, ch.group)
+            if (uhd && playEngine != PlayEngine.EXO &&
+                DecodePolicy.isHard(decodeMode)
+            ) {
+                suppressEngineReplay = true
+                autoUhdExo = true
+                playEngine = PlayEngine.EXO
+                reconnectHint = "4K/8K 直播优先 EXO 硬解…"
+                Diag.log("live", "超高清台自动切 EXO 硬解 ${ch.name}")
+            } else if (!uhd && autoUhdExo) {
+                autoUhdExo = false
+                val pref = EnginePrefs.load(context)
+                if (pref != playEngine) {
+                    suppressEngineReplay = true
+                    playEngine = pref
+                    Diag.log("live", "离开超高清台恢复偏好引擎 ${pref.label}")
+                }
+            }
+        }
+        // OSD/首帧状态切台清零：不残留上一台分辨率/解码器/lag
+        nativeController.videoWidth = 0
+        nativeController.videoHeight = 0
+        nativeController.decoder = ""
+        nativeController.liveLagSec = -1.0
+        nativeController.positionSec = 0.0
+        nativeController.durationSec = 0.0
+        decoderName = ""
+        playableMarked = false
+        lineHeaders.set(ch.effectiveHeaders())
+        lineDrm.set(ch.drm)
+        if (!isReconnect) {
+            dvFallback.begin(app.fnstream.mobile.core.DvPath.NOT_DV)
+            dvPathText = ""
+        }
+        if (ch.drm?.isDeclared == true && playEngine != PlayEngine.EXO) {
+            reconnectHint = "本线带 DRM 声明（${ch.drm.type}），" +
+                "仅 EXO 引擎可按声明授权，当前 ${playEngine.label} 可能播不了"
+        }
         ttffStartedAt = System.currentTimeMillis()
         hasFirstFrame = false
+        positionSec = 0.0
+        durationSec = 0.0
         lastProgressAt = ttffStartedAt
         lastPositionSec = -1.0
         bufferingSince = ttffStartedAt
         triedLines = triedLines + index
         if (playEngine == PlayEngine.EXO) {
             val builder = ExoMediaItem.Builder().setUri(ch.url)
-            if (ch.url.contains(".m3u8", true)) {
-                builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+            // 逐线 format 声明优先于地址嗅探
+            when (ch.format) {
+                "hls" -> builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+                "dash" -> builder.setMimeType(MimeTypes.APPLICATION_MPD)
+                "ism" -> builder.setMimeType(MimeTypes.APPLICATION_SS)
+                else -> if (ch.url.contains(".m3u8", true)) {
+                    builder.setMimeType(MimeTypes.APPLICATION_M3U8)
+                } else if (ch.url.contains(".mpd", true)) {
+                    builder.setMimeType(MimeTypes.APPLICATION_MPD)
+                }
+            }
+            DrmExo.drmConfiguration(ch)?.let {
+                builder.setDrmConfiguration(it)
             }
             player.setMediaItem(builder.build())
             player.prepare()
@@ -1260,10 +1373,12 @@ fun LivePlayerScreen(
         if (error.isNotEmpty()) return
         val reason = if (reasonRaw.startsWith("[")) reasonRaw
             else DecodePolicy.stagedReason(reasonRaw)
-        recordDecodeFailure()
         val nowMs = System.currentTimeMillis()
+        // 冷却先于记账：看门狗 500ms 重复判定不能把一次失败
+        // 记成多次、把路径学习刷到排除
         if (nowMs - lastFailureAt < 3_000) return
         lastFailureAt = nowMs
+        recordDecodeFailure(reason)
         // OK 地址列表优先于自动切换：列表打开期间失败只登记延后，
         // 不换台/切线/换引擎抢焦点关列表，关列表后再处理。
         if (LiveOverlayPolicy.shouldDeferAutoSwitch(showChannelMenu)) {
@@ -1286,6 +1401,9 @@ fun LivePlayerScreen(
         val untried = sameNameIdx.filter { it !in triedLines }
         val enginesLeft = EngineFallback.next(
             playEngine, triedEngines, lastPlayableEngine,
+            preferredOrder = if (currentUhd()) {
+                listOf(PlayEngine.EXO, PlayEngine.IJK, PlayEngine.MPV)
+            } else null,
         ) != null
         when (app.fnstream.mobile.core.LiveStallPolicy.recovery(
             enginesLeft, untried.size, true,
@@ -1385,7 +1503,7 @@ fun LivePlayerScreen(
     // 长时间缓冲视为失败（看门狗主判定在进度轮询，此为兜底）
     LaunchedEffect(buffering, index) {
         if (buffering && error.isEmpty()) {
-            delay(12_000)
+            delay(9_000)
             if (buffering && error.isEmpty()) {
                 handleFailure("长时间缓冲")
             }
@@ -1411,25 +1529,73 @@ fun LivePlayerScreen(
                     PlaybackPrefs.saveLastRebufferCount(context, rebufferCount)
                 }
                 buffering = state == Player.STATE_BUFFERING
+                // 1.0.14：READY/位置前进不等于出画（软解黑屏位置
+                // 照样走）；首帧以视频尺寸出现为准，轮询里统一判定
                 if (state == Player.STATE_READY) {
-                    recordTtffOnce()
-                    markEnginePlayable()
                     reconnectAttempt = 0
-                    reconnectHint = ""
-                    consecutiveFailures = 0
-                    autoAdvanceAttempt = 0
-                    // 已恢复播放：列表打开期间延后的自动切换作废
-                    pendingAutoFailure = ""
-                    pendingDecodeDegrade = false
                 }
                 if (state == Player.STATE_ENDED) {
                     handleFailure("直播流结束")
                 }
             }
 
+            override fun onTracksChanged(
+                tracks: androidx.media3.common.Tracks,
+            ) {
+                // DV 路径判定（1.0.13）：整次只选一条路径，
+                // 原生→P8.1转换（无组件跳过）→HDR10基底层选轨
+                var profile = 0
+                for (group in tracks.groups) {
+                    if (group.type != C.TRACK_TYPE_VIDEO) continue
+                    for (i in 0 until group.length) {
+                        val fmt = group.getTrackFormat(i)
+                        val p = app.fnstream.mobile.core
+                            .DolbyVisionPolicy.profileOfCodecs(fmt.codecs)
+                        if (p > 0) profile = p
+                        if (app.fnstream.mobile.core.DolbyVisionPolicy
+                                .isDolbyVisionMime(fmt.sampleMimeType) &&
+                            profile == 0
+                        ) {
+                            profile = 8
+                        }
+                    }
+                }
+                if (profile > 0 && dvFallback.current ==
+                    app.fnstream.mobile.core.DvPath.NOT_DV
+                ) {
+                    val cap = DolbyVisionProbe.capability(context)
+                    val path = app.fnstream.mobile.core
+                        .DolbyVisionPolicy.decide(profile, cap)
+                    dvFallback.begin(path)
+                    dvPathText = app.fnstream.mobile.core
+                        .DolbyVisionPolicy.describe(profile, cap)
+                    Diag.log("dv", dvPathText)
+                    app.fnstream.mobile.core.DolbyVisionPolicy
+                        .preferredVideoMime(path)?.let { mime ->
+                            player.trackSelectionParameters =
+                                player.trackSelectionParameters
+                                    .buildUpon()
+                                    .setPreferredVideoMimeType(mime)
+                                    .build()
+                        }
+                }
+            }
+
             override fun onPlayerError(e: PlaybackException) {
                 buffering = false
                 Diag.log("live", "直播播放失败 ${e.errorCodeName}")
+                // DV 原生/转换失败：同会话回退 HDR10 基底层一次
+                val dvNext = dvFallback.onFailure()
+                if (dvNext != null) {
+                    dvPathText = "杜比视界原生失败，已回退 HDR10 基底层（同会话一次）"
+                    reconnectHint = dvPathText
+                    player.trackSelectionParameters =
+                        player.trackSelectionParameters.buildUpon()
+                            .setPreferredVideoMimeType(MimeTypes.VIDEO_H265)
+                            .build()
+                    playAt(index, isReconnect = true)
+                    return
+                }
                 if (!tryFlipDecode(e.errorCodeName + " " + (e.message ?: ""))) {
                     handleFailure("播放失败（${e.errorCodeName}）")
                 }
@@ -1533,11 +1699,40 @@ fun LivePlayerScreen(
             if (positionSec > lastPositionSec + 0.2) {
                 lastPositionSec = positionSec
                 lastProgressAt = nowMs
-                if (!hasFirstFrame && positionSec > 0) {
-                    hasFirstFrame = true
-                    recordTtffOnce()
-                    markEnginePlayable()
-                }
+            }
+            // 真实首帧：当前台视频尺寸出现才算出画。MPV hwdec=no
+            // 黑屏时位置/音频在走但无尺寸，看门狗据此快速切走。
+            val frameW = if (playEngine == PlayEngine.EXO) {
+                // EXO 软解黑屏时轨道格式宽已知，只认实际渲染尺寸；
+                // 硬解时格式宽可作隧道模式下尺寸不报的兜底
+                if (actualHard() == false) player.videoSize.width
+                else maxOf(
+                    player.videoSize.width,
+                    player.videoFormat?.width ?: 0,
+                )
+            } else nativeController.videoWidth
+            // 4K/8K 台实际软解不算出画成功（hwdec=no 黑屏/卡顿，
+            // 轨道宽已知也会误判）：看门狗 3 秒切硬解引擎；
+            // 其它引擎都试过、软解是最后兜底时才接受
+            val softUhd = actualHard() == false && currentUhd() &&
+                !PlayEngine.entries.filter { it != playEngine }
+                    .all { it in triedEngines }
+            if (!hasFirstFrame && frameW > 0 && !softUhd) {
+                recordTtffOnce()
+                markEnginePlayable()
+                reconnectAttempt = 0
+                reconnectHint = ""
+                consecutiveFailures = 0
+                autoAdvanceAttempt = 0
+                pendingAutoFailure = ""
+                pendingDecodeDegrade = false
+                Diag.log(
+                    "live",
+                    "直播出画 ${playEngine.label} ${frameW}px " +
+                        "decoder=" + if (playEngine == PlayEngine.EXO) {
+                            decoderName
+                        } else nativeController.decoder,
+                )
             }
             if (buffering) {
                 if (bufferingSince <= 0) bufferingSince = nowMs
@@ -1551,6 +1746,12 @@ fun LivePlayerScreen(
                         bufferingSince, lastProgressAt,
                         pausedByUser = !isPlaying && hasFirstFrame &&
                             !buffering && controlsVisible,
+                        noFirstFrameMs = app.fnstream.mobile.core
+                            .LiveStallPolicy.noFirstFrameThreshold(
+                                currentUhd(),
+                                actualHard() == false ||
+                                    decodeMode == DecodeMode.SOFTWARE,
+                            ),
                     )
                 if (verdict != app.fnstream.mobile.core.LiveStallPolicy
                         .Verdict.OK
@@ -1559,7 +1760,10 @@ fun LivePlayerScreen(
                     handleFailure(
                         when (verdict) {
                             app.fnstream.mobile.core.LiveStallPolicy
-                                .Verdict.NO_FIRST_FRAME -> "无首帧超时"
+                                .Verdict.NO_FIRST_FRAME ->
+                                if (actualHard() == false) {
+                                    "软解黑屏无首帧超时"
+                                } else "无首帧超时"
                             app.fnstream.mobile.core.LiveStallPolicy
                                 .Verdict.BUFFERING -> "长时间缓冲"
                             else -> "画面停滞"
@@ -1578,10 +1782,11 @@ fun LivePlayerScreen(
     // 引擎切换后用新引擎重播当前频道（首进不重复触发）
     var engineStarted by remember { mutableStateOf(false) }
     LaunchedEffect(playEngine) {
-        if (engineStarted) {
+        if (engineStarted && !suppressEngineReplay) {
             decodeDegraded = false
             playAt(index, isReconnect = true)
         }
+        suppressEngineReplay = false
         engineStarted = true
     }
     // 焦点落点：菜单开落播放按钮，菜单/列表都关落根节点（方向键换台切线）
@@ -1823,30 +2028,15 @@ fun LivePlayerScreen(
                 NativeEngineView(
                     engine = playEngine,
                     url = channel?.url.orEmpty(),
-                    headers = buildMap {
-                        channel?.ua?.takeIf { it.isNotEmpty() }
-                            ?.let { put("User-Agent", it) }
-                        channel?.referer?.takeIf { it.isNotEmpty() }
-                            ?.let { put("Referer", it) }
-                    },
+                    headers = channel?.effectiveHeaders().orEmpty(),
                     decodeMode = decodeMode,
                     startSec = 0.0,
                     speed = 1.0f,
                     controller = nativeController,
                     onBuffering = { buffering = it },
-                    onPlaying = {
-                        isPlaying = it
-                        if (it) {
-                            recordTtffOnce()
-                            markEnginePlayable()
-                            reconnectAttempt = 0
-                            reconnectHint = ""
-                            consecutiveFailures = 0
-                            autoAdvanceAttempt = 0
-                            pendingAutoFailure = ""
-                            pendingDecodeDegrade = false
-                        }
-                    },
+                    // FILE_LOADED/onPlaying 不等于出画（hwdec=no
+                    // 黑屏也会报播放中），首帧判定在轮询统一做
+                    onPlaying = { isPlaying = it },
                     onError = { msg ->
                         buffering = false
                         if (!tryFlipDecode(msg)) handleFailure(msg)
@@ -2101,12 +2291,18 @@ fun LivePlayerScreen(
                         color = Color.White,
                     )
                     Text(
-                        "分辨率 ${osdW}×${osdH} · " +
-                            app.fnstream.mobile.core.DecodeCapability
-                                .verdict(
-                                    osdW, osdH, osdDecoder,
-                                    DecodeCapProbe.cap(context),
-                                ),
+                        "分辨率 " + app.fnstream.mobile.core
+                            .LiveEnginePolicy.resolutionLabel(
+                                if (hasFirstFrame) osdW else 0,
+                                if (hasFirstFrame) osdH else 0,
+                            ) +
+                            if (hasFirstFrame && osdW > 0) {
+                                " · " + app.fnstream.mobile.core
+                                    .DecodeCapability.verdict(
+                                        osdW, osdH, osdDecoder,
+                                        DecodeCapProbe.cap(context),
+                                    )
+                            } else " · 打开中",
                         color = Color.White,
                     )
                     Text(
@@ -2158,12 +2354,17 @@ fun LivePlayerScreen(
                         color = TextMain,
                     )
                     Text(
-                        "分辨率：" + if (playEngine == PlayEngine.EXO) {
-                            "${player.videoSize.width}×${player.videoSize.height}"
-                        } else {
-                            "${nativeController.videoWidth}×" +
-                                "${nativeController.videoHeight}"
-                        },
+                        "分辨率：" + app.fnstream.mobile.core
+                            .LiveEnginePolicy.resolutionLabel(
+                                if (!hasFirstFrame) 0
+                                else if (playEngine == PlayEngine.EXO) {
+                                    player.videoSize.width
+                                } else nativeController.videoWidth,
+                                if (!hasFirstFrame) 0
+                                else if (playEngine == PlayEngine.EXO) {
+                                    player.videoSize.height
+                                } else nativeController.videoHeight,
+                            ),
                         color = TextMain,
                     )
                     Text(
@@ -2171,6 +2372,47 @@ fun LivePlayerScreen(
                             .describe(DecodeCapProbe.cap(context)),
                         color = TextMain,
                     )
+                    if (dvPathText.isNotEmpty()) {
+                        Text(dvPathText, color = TextMain)
+                    }
+                    if (channel?.drm?.isDeclared == true) {
+                        Text(
+                            "DRM 声明：${channel.drm.type}" +
+                                if (playEngine == PlayEngine.EXO) {
+                                    "（已传递 EXO）"
+                                } else {
+                                    "（仅 EXO 可授权）"
+                                },
+                            color = TextMain,
+                        )
+                    }
+                    if (channel?.effectiveHeaders()?.isNotEmpty() == true) {
+                        Text(
+                            "逐线头：" + channel.effectiveHeaders()
+                                .keys.joinToString("/"),
+                            color = TextMain,
+                        )
+                    }
+                    Text(
+                        "HLS 广告拦截：" +
+                            if (PlaybackPrefs.hlsAdBlock(context)) {
+                                "开 · " + app.fnstream.mobile.core
+                                    .HlsAdStats.summary()
+                            } else {
+                                "关"
+                            },
+                        color = TextMain,
+                    )
+                    if (playEngine == PlayEngine.MPV) {
+                        Text(
+                            app.fnstream.mobile.core.MpvBackendPolicy
+                                .versionSummary(
+                                    nativeController.mpvVersion,
+                                    nativeController.ffmpegVersion,
+                                ),
+                            color = TextMain,
+                        )
+                    }
                 }
             }
         }
@@ -2310,6 +2552,7 @@ fun LivePlayerScreen(
                                     playEngine = playEngine.next()
                                     triedEngines = setOf(playEngine)
                                     manualEngineSwitch = true
+                                    autoUhdExo = false
                                     menuHint = "已切换引擎：${playEngine.label}" +
                                         "（失败自动切回可播引擎）"
                                 },
@@ -2462,13 +2705,53 @@ fun LivePlayerScreen(
         } else {
             emptyList()
         }
+        // 原生引擎轨道现读（1.0.13 MPV track-list/IJK getTrackInfo）
+        if (playEngine != PlayEngine.EXO) {
+            LaunchedEffect(trackFilter) { nativeController.refreshTracks() }
+        }
         TvSheet(
             title = if (trackFilter == 1) "音轨" else "视轨",
-            onDismiss = { trackFilter = 0 },
+            onDismiss = {
+                trackFilter = 0
+                runCatching { playFocus.requestFocus() }
+            },
         ) {
-            if (groups.isEmpty() || groups.all { it.length == 0 }) {
+            val nativeKind = if (trackFilter == 1) {
+                app.fnstream.mobile.core.NativeTrackKind.AUDIO
+            } else {
+                app.fnstream.mobile.core.NativeTrackKind.VIDEO
+            }
+            val nativeTracks = if (playEngine == PlayEngine.EXO) {
+                emptyList()
+            } else {
+                app.fnstream.mobile.core.NativeTracks.filter(
+                    nativeController.tracks, nativeKind,
+                )
+            }
+            if (playEngine != PlayEngine.EXO && nativeTracks.isNotEmpty()) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    nativeTracks.forEach { track ->
+                        TvRow(
+                            text = track.displayLabel(),
+                            selected = track.selected,
+                            onClick = {
+                                nativeController.selectTrack(
+                                    nativeKind, track.id,
+                                )
+                                menuHint = "已切换" + track.displayLabel()
+                                trackFilter = 0
+                                runCatching { playFocus.requestFocus() }
+                            },
+                        )
+                    }
+                }
+            } else if (groups.isEmpty() || groups.all { it.length == 0 }) {
                 Text(
-                    if (trackFilter == 1) {
+                    if (playEngine != PlayEngine.EXO) {
+                        "${playEngine.label} 未列出可选" +
+                            if (trackFilter == 1) "音轨" else "视轨" +
+                            "（流未就绪或该流无此轨道）"
+                    } else if (trackFilter == 1) {
                         "当前频道没有可选音轨"
                     } else {
                         "当前频道没有可选视轨"
