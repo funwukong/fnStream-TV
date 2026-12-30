@@ -49,14 +49,16 @@ android {
                 ?: File(System.getProperty("user.home"), ".config/fnstream-tv/signing.properties")
             val props = Properties()
             if (propsFile.isFile) propsFile.inputStream().use { props.load(it) }
-            fun cfg(env: String, key: String): String? =
-                System.getenv(env)?.takeIf { it.isNotBlank() } ?: props.getProperty(key)
-            val ks = cfg("FNSTREAM_TV_KEYSTORE", "storeFile")
+            fun cfg(env: String, key: String, alt: String? = null): String? =
+                System.getenv(env)?.takeIf { it.isNotBlank() }
+                    ?: alt?.let { System.getenv(it)?.takeIf { v -> v.isNotBlank() } }
+                    ?: props.getProperty(key)
+            val ks = cfg("FNSTREAM_TV_KEYSTORE", "storeFile", "FNSTREAM_KEYSTORE_FILE")
             if (ks != null && File(ks).isFile) {
                 storeFile = File(ks)
-                storePassword = cfg("FNSTREAM_TV_STORE_PASSWORD", "storePassword")
-                keyAlias = cfg("FNSTREAM_TV_KEY_ALIAS", "keyAlias")
-                keyPassword = cfg("FNSTREAM_TV_KEY_PASSWORD", "keyPassword")
+                storePassword = cfg("FNSTREAM_TV_STORE_PASSWORD", "storePassword", "FNSTREAM_KEYSTORE_PASSWORD")
+                keyAlias = cfg("FNSTREAM_TV_KEY_ALIAS", "keyAlias", "FNSTREAM_KEY_ALIAS")
+                keyPassword = cfg("FNSTREAM_TV_KEY_PASSWORD", "keyPassword", "FNSTREAM_KEY_PASSWORD")
             }
         }
     }

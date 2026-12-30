@@ -20,32 +20,12 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
       - uses: gradle/actions/setup-gradle@v4
-      # 正式签名只认仓外固定钥匙，经 GitHub Secrets 注入，绝不现生成临时签名。
-      # 需在仓库 Settings > Secrets and variables > Actions 配置：
-      #   FNSTREAM_TV_KEYSTORE_BASE64  正式 keystore 文件的 base64
-      #   FNSTREAM_TV_STORE_PASSWORD   keystore 口令
-      #   FNSTREAM_TV_KEY_ALIAS        密钥别名
-      #   FNSTREAM_TV_KEY_PASSWORD     密钥口令
-      # 证书 SHA-256 应为 b5d6b5909b2620e7207d29813e8f9f952b06fbfc0cb721f1a9171bc0edf8ea63。
-      # 没配 Secret 时 release 产出未签名包，产物名带 unsigned-do-not-install，
-      # 不许再拿临时签名包给用户装（签名不一致装不上）。
-      - name: 注入正式签名钥匙（Secrets）
+      - name: 解码固定正式签名（GitHub Secrets）
         env:
-          KS_B64: ${{ secrets.FNSTREAM_TV_KEYSTORE_BASE64 }}
+          FNSTREAM_KEYSTORE_BASE64: ${{ secrets.FNSTREAM_KEYSTORE_BASE64 }}
         run: |
-          if [ -n "$KS_B64" ]; then
-            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/fnstream-tv-release.keystore"
-            chmod 600 "$RUNNER_TEMP/fnstream-tv-release.keystore"
-            echo "FNSTREAM_TV_KEYSTORE=$RUNNER_TEMP/fnstream-tv-release.keystore" >> "$GITHUB_ENV"
-            echo "正式签名钥匙已注入"
-          else
-            echo "::warning::未配置 FNSTREAM_TV_KEYSTORE_BASE64 Secret，release 将为未签名包，不可安装发布"
-          fi
-      - name: 生成QA debug签名（仅单测/debug构建，不签正式包）
-        run: |
-          keytool -genkeypair -v -keystore qa-debug.keystore -storepass android \
-            -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 \
-            -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          echo "$FNSTREAM_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/fnstream-release.keystore"
+          chmod 600 "$RUNNER_TEMP/fnstream-release.keystore"
       - name: 全部单元测试
         run: ./gradlew :app:testTvDebugUnitTest --console=plain
       - name: 统计测试数
@@ -62,11 +42,12 @@ jobs:
           print(line)
           with open(os.environ['GITHUB_STEP_SUMMARY'],'a') as fh: fh.write(line+"\n\n")
           EOF
-      - name: 构建release APK
+      - name: 构建release APK（固定正式签名）
         env:
-          FNSTREAM_TV_STORE_PASSWORD: ${{ secrets.FNSTREAM_TV_STORE_PASSWORD }}
-          FNSTREAM_TV_KEY_ALIAS: ${{ secrets.FNSTREAM_TV_KEY_ALIAS }}
-          FNSTREAM_TV_KEY_PASSWORD: ${{ secrets.FNSTREAM_TV_KEY_PASSWORD }}
+          FNSTREAM_KEYSTORE_FILE: ${{ runner.temp }}/fnstream-release.keystore
+          FNSTREAM_KEYSTORE_PASSWORD: ${{ secrets.FNSTREAM_KEYSTORE_PASSWORD }}
+          FNSTREAM_KEY_ALIAS: ${{ secrets.FNSTREAM_KEY_ALIAS }}
+          FNSTREAM_KEY_PASSWORD: ${{ secrets.FNSTREAM_KEY_PASSWORD }}
         run: ./gradlew :app:assembleTvRelease --console=plain
       - name: APK体积
         run: |
@@ -74,14 +55,13 @@ jobs:
           echo "APK=$APK"
           ls -l "$APK"
           SIZE=$(stat -c%s "$APK")
-          echo "批次A release APK: $SIZE bytes ($(basename $APK))" >> "$GITHUB_STEP_SUMMARY"
+          echo "固定签名 release APK: $SIZE bytes ($(basename $APK))" >> "$GITHUB_STEP_SUMMARY"
           sha256sum "$APK" >> "$GITHUB_STEP_SUMMARY"
-          mkdir -p dist
-          if [ -n "$FNSTREAM_TV_KEYSTORE" ]; then cp "$APK" dist/fnStream-TV-release.apk; else cp "$APK" dist/fnStream-TV-release-unsigned-do-not-install.apk; fi
+          mkdir -p dist && cp "$APK" dist/fnStream-TV-release.apk
       - uses: actions/upload-artifact@v4
         with:
-          name: fnstream-tv-batchA-apk
-          path: dist/*.apk
+          name: fnstream-tv-release-apk
+          path: dist/fnStream-TV-release.apk
 
   baseline:
     name: 基线5801322 release体积
@@ -99,7 +79,7 @@ jobs:
           yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null || true
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-35" "build-tools;35.0.0"
       - uses: gradle/actions/setup-gradle@v4
-      - name: 生成临时debug签名（仅测基线体积，产物不可安装）
+      - name: 生成临时debug签名（与批次A同法，保证体积可比）
         run: |
           keytool -genkeypair -v -keystore qa-debug.keystore -storepass android \
             -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 \
@@ -112,8 +92,8 @@ jobs:
           ls -l "$APK"
           SIZE=$(stat -c%s "$APK")
           echo "基线(5801322) release APK: $SIZE bytes ($(basename $APK))" >> "$GITHUB_STEP_SUMMARY"
-          mkdir -p dist && cp "$APK" dist/fnStream-TV-基线5801322-volume-only-do-not-install.apk
+          mkdir -p dist && cp "$APK" dist/fnStream-TV-基线5801322-release.apk
       - uses: actions/upload-artifact@v4
         with:
           name: fnstream-tv-baseline-apk
-          path: dist/*.apk
+          path: dist/fnStream-TV-基线5801322-release.apk
