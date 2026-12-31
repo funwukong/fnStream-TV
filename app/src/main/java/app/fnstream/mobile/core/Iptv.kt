@@ -254,12 +254,20 @@ object IptvParser {
         return out
     }
 
+    // 属性正则按 key 预编译：每频道约 9 次 attr，旧写法每次编译，
+    // 1 万频道订阅 = 约 9 万次正则编译，是直播列表冻结源之一。
+    private val attrRegexes = HashMap<String, Regex>()
+
     /** 取 #EXTINF 属性值：双引号/单引号/无引号，key 词边界。 */
     private fun attr(line: String, key: String): String {
-        val regex = Regex(
-            "(?i)(?:^|[\\s,])" + Regex.escape(key) +
-                "\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s,]+))"
-        )
+        val regex = synchronized(attrRegexes) {
+            attrRegexes.getOrPut(key) {
+                Regex(
+                    "(?i)(?:^|[\\s,])" + Regex.escape(key) +
+                        "\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)'|([^\\s,]+))"
+                )
+            }
+        }
         val m = regex.find(line) ?: return ""
         return m.groupValues[1].ifEmpty { m.groupValues[2] }
             .ifEmpty { m.groupValues[3] }.trim()

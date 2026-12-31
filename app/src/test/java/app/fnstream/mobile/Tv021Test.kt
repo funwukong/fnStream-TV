@@ -7,7 +7,6 @@ import app.fnstream.mobile.core.DecodeSelect
 import app.fnstream.mobile.core.QrFill
 import app.fnstream.mobile.core.QrFillServer
 import app.fnstream.mobile.core.QrFillSession
-import app.fnstream.mobile.core.TvScale
 import app.fnstream.mobile.ui.PlayEngine
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -18,37 +17,8 @@ class Tv021Test {
 
     // ---- 缩放（0.2.1：一屏两行海报、选集多列） ----
 
-    @Test
-    fun posterGridTwoRowsAt1080p() {
-        // 1.0.6 每行 5 个：宽 960 - 页边距 56 - 网格内边距 20 = 884
-        assertEquals(5, TvScale.POSTER_COLUMNS)
-        val cols = TvScale.gridColumns(
-            884, TvScale.POSTER_MIN_WIDTH_DP, TvScale.POSTER_GAP_H_DP,
-        )
-        assertEquals(5, cols)
-        val colWidth = TvScale.gridColumnWidthDp(
-            884, TvScale.POSTER_MIN_WIDTH_DP, TvScale.POSTER_GAP_H_DP,
-        )
-        assertTrue("列宽应在 155-170，实际 $colWidth", colWidth in 155..170)
-        // 5 列大海报一屏一整行+第二行露头（几何必然）
-        assertEquals(1, TvScale.visiblePosterRows(430, colWidth))
-        // 旧规格 190dp 一屏只有一行
-        assertEquals(1, TvScale.visiblePosterRows(430, 190))
-    }
 
-    @Test
-    fun episodeGridManyColumns() {
-        // 详情宽 960 - 边距 64 - 网格内边距 12 = 884
-        assertEquals(8, TvScale.episodeColumns(884))
-        assertTrue(TvScale.EPISODE_MIN_WIDTH_DP < 150)
-    }
 
-    @Test
-    fun focusScaleOverflowWithinGap() {
-        val cardH = TvScale.posterCardHeightDp(162)
-        val overflow = cardH * (TvScale.FOCUS_SCALE - 1f) / 2f
-        assertTrue(overflow <= TvScale.POSTER_GAP_V_DP)
-    }
 
     // ---- 扫码填写 token / 表单 / 局域网 ----
 

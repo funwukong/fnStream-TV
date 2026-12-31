@@ -1,10 +1,18 @@
 package app.fnstream.mobile.core
 
 /**
- * 性能测量基线（第一批，只打点不改行为）：TTFF 按场景×引擎、
- * 海报 UI 层命中/耗时、冷启动分段汇总。只记计数与毫秒，
+ * 性能测量基线（只打点不改行为）：TTFF 按场景×引擎、海报命中/耗时、
+ * 直播/EPG 解析耗时、冷启动分段汇总。只记计数与毫秒，
  * 不记片名/频道名/地址/令牌。进程内统计，重启清零；
  * 设置页「性能测量基线」与复制诊断日志可见，截图即可回传。
+ *
+ * 口径（阶段0统一，2026-12-31）：
+ * - TTFF = 起播请求发出 -> 首帧出画。EXO 用 onRenderedFirstFrame，
+ *   MPV/IJK 用 onPlaying（原生首帧近似），直播用视频尺寸出现。
+ *   旧口径 EXO 用 STATE_READY（缓冲就绪≠出画，偏乐观），
+ *   与新口径数据不可直接对比。
+ * - 海报来源 = Coil DataSource（MEMORY_CACHE/DISK_CACHE/NETWORK），
+ *   旧调用方传 "poster"/"tmdb" 导致命中率恒 0，已修正。
  */
 object Perf {
     private const val MAX_SAMPLES = 200
@@ -70,7 +78,8 @@ object Perf {
     private val posterNetworkMs = mutableListOf<Long>()
 
     /**
-     * @param source MEMORY_CACHE / DISK_CACHE / NETWORK / 其它（失败传空）
+     * @param source Coil DataSource 名：MEMORY_CACHE / DISK_CACHE /
+     * NETWORK（失败传空）。传其它字符串会全记成网络，命中率失真。
      */
     @Synchronized
     fun recordPoster(elapsedMs: Long, ok: Boolean, source: String) {
@@ -85,7 +94,7 @@ object Perf {
             while (posterOkMs.size > MAX_SAMPLES) posterOkMs.removeAt(0)
         }
         when (source) {
-            "MEMORY_CACHE" -> {
+            "MEMORY_CACHE", "MEMORY" -> {
                 posterMemoryHit++
                 if (elapsedMs >= 0) posterCacheMs += elapsedMs
             }
@@ -100,6 +109,18 @@ object Perf {
         }
         while (posterCacheMs.size > MAX_SAMPLES) posterCacheMs.removeAt(0)
         while (posterNetworkMs.size > MAX_SAMPLES) posterNetworkMs.removeAt(0)
+    }
+
+    // ---- 解析耗时：直播订阅/EPG/合并（冻结治理前后同口径对比）----
+    private val parseMs = mutableMapOf<String, MutableList<Long>>()
+
+    @Synchronized
+    fun recordParse(label: String, elapsedMs: Long) {
+        if (elapsedMs < 0) return
+        val list = parseMs.getOrPut(label) { mutableListOf() }
+        list += elapsedMs
+        while (list.size > MAX_SAMPLES) list.removeAt(0)
+        Diag.log("perf", "解析 $label ${elapsedMs}ms")
     }
 
     /** 纯计算（可单测）：命中率百分比，成功为 0 返回 -1。 */
@@ -137,6 +158,13 @@ object Perf {
         lines += fmtStats("海报成功耗时", posterOkMs)
         lines += fmtStats("海报缓存耗时", posterCacheMs)
         lines += fmtStats("海报网络耗时", posterNetworkMs)
+        if (parseMs.isEmpty()) {
+            lines += "解析耗时 暂无样本（进直播页后自动记录）"
+        } else {
+            parseMs.keys.sorted().forEach { label ->
+                lines += fmtStats("解析 $label", parseMs[label].orEmpty())
+            }
+        }
         return lines
     }
 
@@ -148,6 +176,7 @@ object Perf {
         posterAttempts = 0; posterOk = 0; posterFail = 0
         posterMemoryHit = 0; posterDiskHit = 0; posterNetwork = 0
         posterOkMs.clear(); posterCacheMs.clear(); posterNetworkMs.clear()
+        parseMs.clear()
     }
 }
 

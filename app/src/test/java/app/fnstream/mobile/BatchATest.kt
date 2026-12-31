@@ -1,6 +1,5 @@
 package app.fnstream.mobile
 
-import app.fnstream.mobile.core.PosterSize
 import app.fnstream.mobile.core.TimedCache
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNull
@@ -28,12 +27,4 @@ class BatchATest {
         assertNull(c.get("a"))
     }
 
-    @Test
-    fun posterSizeTiers() {
-        // 130dp 卡：density 1.5 显示 195px、2.0 显示 260px，均留余量选档
-        assertEquals(240, PosterSize.widthPx(130, 1.5f))
-        assertEquals(320, PosterSize.widthPx(130, 2.0f))
-        assertEquals(480, PosterSize.widthPx(130, 3.0f))
-        assertEquals(480, PosterSize.heightPx(320))
-    }
 }

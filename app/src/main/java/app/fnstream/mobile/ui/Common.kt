@@ -5,7 +5,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.ExperimentalFoundationApi
-import androidx.compose.foundation.focusable
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.input.key.KeyEventType
@@ -29,7 +28,6 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
@@ -51,7 +49,6 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import coil.compose.AsyncImagePainter
-import coil.compose.rememberAsyncImagePainter
 import androidx.compose.foundation.Image
 import app.fnstream.mobile.core.MediaItem
 
@@ -305,27 +302,6 @@ fun Modifier.glass(radius: androidx.compose.ui.unit.Dp = 20.dp): Modifier {
         .border(
             if (ThemeState.palette.glass) 1.5.dp else 1.2.dp,
             SpecularBrush, shape,
-        )
-}
-
-/**
- * TV 遥控焦点强高亮：聚焦放大 1.05 + 4dp 主题强描边 + 高亮底色，
- * 大屏远距离一眼可辨。所有可聚焦元素统一走它或 TvButton。
- */
-@Composable
-fun Modifier.tvFocus(radius: androidx.compose.ui.unit.Dp = 16.dp): Modifier {
-    var focused by remember { mutableStateOf(false) }
-    val p = ThemeState.palette
-    return this.onFocusChanged { focused = it.isFocused }
-        .scale(if (focused) 1.05f else 1f)
-        .background(
-            if (focused) p.accent.copy(alpha = 0.35f) else Color.Transparent,
-            RoundedCornerShape(radius),
-        )
-        .border(
-            if (focused) 4.dp else 0.dp,
-            if (focused) p.focusBorder else Color.Transparent,
-            RoundedCornerShape(radius),
         )
 }
 
@@ -839,10 +815,9 @@ fun Poster(
                             .result(current, "成功")
                         app.fnstream.mobile.core.PosterMatch
                             .rememberMatched(item.guid, current)
-                        recordPosterOnce(
-                            true,
-                            if (exhausted) "tmdb" else "poster",
-                        )
+                        // 来源用 Coil DataSource 真值（旧传 poster/tmdb
+                        // 与 Perf 期望字符串不匹配，命中率恒 0）
+                        recordPosterOnce(true, st.result.dataSource.name)
                     }
                     is AsyncImagePainter.State.Error -> {
                         app.fnstream.mobile.core.PosterDiag.result(

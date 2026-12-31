@@ -211,9 +211,13 @@ internal object EpgCache {
         val gen = generation
         cache.get(url)?.let { return it }
         val text = fetchEpgText(url)
+        val parseStart = System.currentTimeMillis()
         val data = withContext(Dispatchers.Default) {
             EpgParser.parse(text, url)
         }
+        app.fnstream.mobile.core.Perf.recordParse(
+            "EPG", System.currentTimeMillis() - parseStart,
+        )
         if (gen == generation) cache.put(url, data)
         Diag.log(
             "epg",
@@ -267,9 +271,14 @@ internal object LiveChannelCache {
                     gate.withPermit {
                         try {
                             val text = fetchSubscriptionText(sub.url)
+                            val parseStart = System.currentTimeMillis()
                             val parsed = withContext(Dispatchers.Default) {
                                 IptvParser.parse(text, sub.url)
                             }
+                            app.fnstream.mobile.core.Perf.recordParse(
+                                "直播订阅",
+                                System.currentTimeMillis() - parseStart,
+                            )
                             LiveSubResult(
                                 sub, parsed,
                                 if (parsed.isEmpty()) {
@@ -336,20 +345,31 @@ internal suspend fun loadMergedLiveChannels(
     forceFpk: Boolean = LiveRefreshPolicy.forceFpkOnEnterLive(),
 ): List<IptvChannel> {
     val prefs = store.loadZhiboPrefs()
-    val subChannels = LiveAdFilter.filter(
-        DirectSubCodec.mergeLiveChannels(
-            LiveChannelCache.load(store, force)
-                .map { it.sub to it.channels }
+    val subResults = LiveChannelCache.load(store, force)
+    // 合并/过滤移出主线程（旧在调用方主线程跑，万线级冻结）
+    val subChannels = withContext(Dispatchers.Default) {
+        LiveAdFilter.filter(
+            DirectSubCodec.mergeLiveChannels(
+                subResults.map { it.sub to it.channels }
+            )
         )
-    )
+    }
     if (!prefs.enabled || session == null || api == null) return subChannels
     val fpk = runCatching { ZhiboCache.load(api, session, forceFpk) }
         .getOrNull()?.channels.orEmpty()
-    val shownFpk = LiveAdFilter.filter(fpk)
-    return when (prefs.mode) {
-        LiveSourceMode.MERGE -> LiveSourceMerger.merge(shownFpk, subChannels)
-        LiveSourceMode.SWITCH -> shownFpk + subChannels
+    val mergeStart = System.currentTimeMillis()
+    val merged = withContext(Dispatchers.Default) {
+        val shownFpk = LiveAdFilter.filter(fpk)
+        when (prefs.mode) {
+            LiveSourceMode.MERGE ->
+                LiveSourceMerger.merge(shownFpk, subChannels)
+            LiveSourceMode.SWITCH -> shownFpk + subChannels
+        }
     }
+    app.fnstream.mobile.core.Perf.recordParse(
+        "直播合并", System.currentTimeMillis() - mergeStart,
+    )
+    return merged
 }
 
 /** 一条直播订阅的拉取状态（只记名称/条数/状态，不记地址）。 */
@@ -403,11 +423,13 @@ fun LiveScreen(
         loading = true
         error = ""
         val results = LiveChannelCache.load(store, forceSub)
-        val subChannels = LiveAdFilter.filter(
-            DirectSubCodec.mergeLiveChannels(
-                results.map { it.sub to it.channels }
+        val subChannels = withContext(Dispatchers.Default) {
+            LiveAdFilter.filter(
+                DirectSubCodec.mergeLiveChannels(
+                    results.map { it.sub to it.channels }
+                )
             )
-        )
+        }
         val statusList = results.map { SubStatus(it.sub.name, it.status) }
             .toMutableList()
         var fpkChannels = emptyList<IptvChannel>()
@@ -436,11 +458,17 @@ fun LiveScreen(
                 }
             }
         }
-        channels = when (prefs.mode) {
-            LiveSourceMode.MERGE ->
-                LiveSourceMerger.merge(fpkChannels, subChannels)
-            LiveSourceMode.SWITCH -> fpkChannels + subChannels
+        val mergeStart = System.currentTimeMillis()
+        channels = withContext(Dispatchers.Default) {
+            when (prefs.mode) {
+                LiveSourceMode.MERGE ->
+                    LiveSourceMerger.merge(fpkChannels, subChannels)
+                LiveSourceMode.SWITCH -> fpkChannels + subChannels
+            }
         }
+        app.fnstream.mobile.core.Perf.recordParse(
+            "直播合并", System.currentTimeMillis() - mergeStart,
+        )
         // 互切默认落在有频道的来源
         if (prefs.mode == LiveSourceMode.SWITCH) {
             sourceTab = when {
@@ -472,8 +500,10 @@ fun LiveScreen(
                 }
                 if (datas.isNotEmpty()) {
                     var filled = 0
-                    channels = app.fnstream.mobile.core
-                        .borrowChannelLogos(channels.map { ch ->
+                    val snapshot = channels
+                    channels = withContext(Dispatchers.Default) {
+                        app.fnstream.mobile.core
+                        .borrowChannelLogos(snapshot.map { ch ->
                             if (ch.logo.isNotEmpty()) {
                                 ch
                             } else {
@@ -486,6 +516,7 @@ fun LiveScreen(
                                 ch.copy(logo = logo)
                             }
                         })
+                    }
                     Diag.log("live", "EPG 台标回填 $filled 个频道")
                 }
             }

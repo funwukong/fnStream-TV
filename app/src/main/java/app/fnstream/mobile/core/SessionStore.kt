@@ -86,7 +86,6 @@ class SessionStore(context: Context) {
     }
 
     /** 上次冷启动首屏耗时 ms（设置/诊断显示）。 */
-    fun loadStartupMs(): Long = prefs.getLong(KEY_STARTUP_MS, -1L)
     fun saveStartupMs(ms: Long) {
         if (ms >= 0) prefs.edit().putLong(KEY_STARTUP_MS, ms).apply()
     }

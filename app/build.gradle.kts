@@ -23,7 +23,6 @@ android {
         targetSdk = 35
         versionCode = 114
         versionName = "1.0.14"
-        buildConfigField("boolean", "IS_TV", "true")
     }
 
     signingConfigs {
@@ -67,7 +66,6 @@ android {
     productFlavors {
         create("tv") {
             dimension = "form"
-            buildConfigField("boolean", "IS_TV", "true")
         }
     }
     buildTypes {

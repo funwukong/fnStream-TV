@@ -5,11 +5,9 @@ import androidx.activity.compose.BackHandler
 import android.content.pm.ActivityInfo
 import android.view.WindowManager
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.focusable
 import android.view.KeyEvent
 import androidx.compose.foundation.lazy.LazyRow
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -162,9 +160,12 @@ fun PlayerScreen(
     var loadStartedAt by remember { mutableStateOf(0L) }
     var ttffStartedAt by remember { mutableStateOf(0L) }
     var hasFirstFrame by remember { mutableStateOf(initialSession != null) }
-    // 测量基线：首帧只记一次 TTFF（点播×引擎），不改播放行为
+    // 测量基线：首帧只记一次 TTFF（点播×引擎），不改播放行为。
+    // 独立标记：hasFirstFrame 在 READY 已置位，不能拿它挡首帧记录。
+    var ttffRecorded by remember { mutableStateOf(false) }
     fun recordTtffOnce() {
-        if (!hasFirstFrame && ttffStartedAt > 0) {
+        if (!ttffRecorded && ttffStartedAt > 0) {
+            ttffRecorded = true
             app.fnstream.mobile.core.Perf.recordTtff(
                 "点播", playEngine.label,
                 System.currentTimeMillis() - ttffStartedAt,
@@ -348,6 +349,7 @@ fun PlayerScreen(
         }
         loadStartedAt = System.currentTimeMillis()
         ttffStartedAt = loadStartedAt
+        ttffRecorded = false
         hasFirstFrame = false
         loading = true
         error = ""
@@ -529,10 +531,16 @@ fun PlayerScreen(
                 if (!playing) report()
             }
 
+            override fun onRenderedFirstFrame() {
+                // TTFF 口径统一为首帧出画（旧 STATE_READY 是缓冲就绪，
+                // 偏乐观且与 MPV/IJK onPlaying、直播尺寸出现不可比）
+                recordTtffOnce()
+                hasFirstFrame = true
+            }
+
             override fun onPlaybackStateChanged(state: Int) {
                 buffering = state == Player.STATE_BUFFERING
                 if (state == Player.STATE_READY) {
-                    recordTtffOnce()
                     hasFirstFrame = true
                     markEnginePlayable()
                 }

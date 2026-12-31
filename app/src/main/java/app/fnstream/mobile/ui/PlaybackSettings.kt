@@ -50,10 +50,6 @@ object PlaybackPrefs {
     fun saveVulkan(context: Context, on: Boolean) =
         prefs(context).edit().putBoolean("mpv_vulkan", on).apply()
 
-    /** 渲染方式：目前只有 Surface（原生 SurfaceView / PlayerView）。 */
-    fun renderMode(context: Context): String =
-        prefs(context).getString("render_mode", "Surface") ?: "Surface"
-
     /** 缩放比例：0原始 1填充 2拉伸。 */
     fun scaleMode(context: Context): Int =
         prefs(context).getInt("scale_mode", 0).coerceIn(0, 2)
@@ -384,7 +380,6 @@ fun PlaybackSettingsCard() {
             vulkan = !vulkan
             PlaybackPrefs.saveVulkan(context, vulkan)
         }
-        SettingRow("渲染方式", PlaybackPrefs.renderMode(context)) {}
         SettingRow("缩放比例", PlaybackPrefs.scaleLabel(scaleMode)) {
             scaleMode = (scaleMode + 1) % 3
             PlaybackPrefs.saveScaleMode(context, scaleMode)

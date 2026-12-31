@@ -3,7 +3,6 @@ package app.fnstream.mobile
 import app.fnstream.mobile.core.ChannelNameNormalizer
 import app.fnstream.mobile.core.EpgParser
 import app.fnstream.mobile.core.IptvParser
-import app.fnstream.mobile.core.TvScale
 import app.fnstream.mobile.core.IptvChannel
 import app.fnstream.mobile.core.LiveSourceMerger
 import app.fnstream.mobile.core.ZhiboParser
@@ -14,17 +13,6 @@ import org.junit.Test
 
 class Tv106Test {
 
-    @Test
-    fun posterFiveColumns() {
-        assertEquals(5, TvScale.POSTER_COLUMNS)
-        assertEquals(
-            5,
-            TvScale.gridColumns(
-                884, TvScale.POSTER_MIN_WIDTH_DP,
-                TvScale.POSTER_GAP_H_DP,
-            ),
-        )
-    }
 
     @Test
     fun logoAliasesRelativeAndSingleQuote() {

@@ -157,49 +157,55 @@ object LiveSourceMerger {
         fpk: List<IptvChannel>,
         sub: List<IptvChannel>,
     ): List<IptvChannel> {
+        // O(n) 合并（旧写法每插入一条全表扫首条+全表更新组末尾+
+        // 列表中间插入，5k+5k 线桌面实测 3.3 秒，是直播冻结主源）。
+        // 语义不变：fpk 保序去重；订阅同台线按序插到 fpk 同台
+        // 最后一线之后（台名/分组以 fpk 首条为准）；订阅独有台
+        // 按原序追加尾部。
         val seenUrl = HashSet<String>()
-        val out = mutableListOf<IptvChannel>()
-        // fpk 先入表并记每台首条位置，订阅同台线插入其台组末尾
-        val groupEnd = HashMap<String, Int>()
+        val fpkOut = mutableListOf<IptvChannel>()
+        val firstByKey = HashMap<String, IptvChannel>()
+        val lastIndexByKey = HashMap<String, Int>()
+        val keyCache = HashMap<String, String>()
+        fun keyOf(name: String): String =
+            keyCache.getOrPut(name) { ChannelNameNormalizer.key(name) }
         for (ch in fpk) {
             if (!seenUrl.add(ch.url)) continue
-            out += ch
-            groupEnd[ChannelNameNormalizer.key(ch.name)] = out.size
+            val key = keyOf(ch.name)
+            firstByKey.putIfAbsent(key, ch)
+            lastIndexByKey[key] = fpkOut.size
+            fpkOut += ch
         }
+        val insertsByKey = HashMap<String, MutableList<IptvChannel>>()
         val tail = mutableListOf<IptvChannel>()
         for (ch in sub) {
             if (!seenUrl.add(ch.url)) continue
-            val key = ChannelNameNormalizer.key(ch.name)
-            val end = groupEnd[key]
-            if (end == null) {
+            val key = keyOf(ch.name)
+            val first = firstByKey[key]
+            if (first == null) {
                 tail += ch
             } else {
-                // 同台合并：跟在 fpk 同台线路之后，台名/分组以 fpk 为准
-                val first = out.first {
-                    ChannelNameNormalizer.key(it.name) == key
-                }
-                out.add(
-                    end,
-                    ch.copy(
-                        name = first.name,
-                        group = first.group,
-                        logo = ch.logo.ifEmpty { first.logo },
-                    ),
+                insertsByKey.getOrPut(key) { mutableListOf() } += ch.copy(
+                    name = first.name,
+                    group = first.group,
+                    logo = ch.logo.ifEmpty { first.logo },
                 )
-                // 插入后其后各台组末尾整体后移一位
-                for ((k, v) in groupEnd.entries.toList()) {
-                    if (v >= end) groupEnd[k] = v + 1
-                }
-                groupEnd[key] = end + 1
+            }
+        }
+        val out = ArrayList<IptvChannel>(fpkOut.size + sub.size)
+        for ((index, ch) in fpkOut.withIndex()) {
+            out += ch
+            val key = keyOf(ch.name)
+            if (lastIndexByKey[key] == index) {
+                insertsByKey[key]?.let { out.addAll(it) }
             }
         }
         // 订阅独有台按原序追加，同名相邻保左右切线
         val tailSeen = HashSet<String>()
-        val tailOut = mutableListOf<IptvChannel>()
         for (ch in tail) {
-            if (tailSeen.add(ch.name + "\n" + ch.url)) tailOut += ch
+            if (tailSeen.add(ch.name + "\n" + ch.url)) out += ch
         }
-        return borrowChannelLogos(out + tailOut)
+        return borrowChannelLogos(out)
     }
 
     /** 互切模式按来源切分（保持各自原序）。 */
