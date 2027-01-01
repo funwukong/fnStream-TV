@@ -10,17 +10,31 @@ package app.fnstream.mobile.core
  * 主因是等关键帧/分片超时/硬解不适配，不是 DRM 授权。
  */
 object LiveStallPolicy {
-    // 1.0.14 直播阈值缩短：真机苏州4K 黑屏约 9 秒才被发现，
-    // 无首帧 8s/缓冲 10s 太慢；软解黑屏与 4K/8K 再快一档。
-    const val NO_FIRST_FRAME_MS = 6_000L
-    const val NO_FIRST_FRAME_UHD_MS = 4_000L
+    // 1.0.19 源卡与解码真错误分开（参考 FongMi 只借思路）：
+    // 网络阶段无首帧/久缓冲是源卡，给源恢复机会，阈值放宽；
+    // 实际软解黑屏是解码问题，仍 3 秒快速切引擎/切线不放宽。
+    // 1.0.21 缓冲三批：无首帧等 20 秒、已出画缓冲等 30 秒，
+    // 水位在涨自动续命（见 LiveBufferPolicy.waterAlive）；
+    // 软解黑屏是真解码问题，仍 3 秒切不放宽。
+    const val NO_FIRST_FRAME_MS = 20_000L
+    const val NO_FIRST_FRAME_UHD_MS = 15_000L
     const val NO_FIRST_FRAME_SOFT_MS = 3_000L
-    const val BUFFERING_MS = 7_000L
-    const val POSITION_STALL_MS = 5_000L
+    const val BUFFERING_MS = 30_000L
+    const val POSITION_STALL_MS = 15_000L
+    // 8K/4K 软解停滞快速切回硬解（真机 CCTV 8K 切 FFmpeg
+    // 软解画面停住）：已出画后画面停滞 3 秒、或缓冲且水位
+    // 不涨 5 秒即判，不等 30 秒久缓冲；硬解台不适用。
+    const val SOFT_UHD_STALL_MS = 3_000L
+    const val SOFT_UHD_BUFFERING_MS = 5_000L
+    /** 1.0.21 源卡同台恢复不跑台：自动换台上限 0。 */
+    const val NETWORK_AUTO_ADVANCE_CAP = 0
+    const val NETWORK_RECONNECT_DELAY_MS = 2_000L
+    const val NETWORK_ADVANCE_DELAY_MS = 2_500L
+    const val DECODE_AUTO_ADVANCE_CAP = 10
 
     /**
      * 无首帧阈值：实际软解（MPV hwdec=no/IJK avcodec/EXO 软解器）
-     * 黑屏最快切走；4K/8K 频道次之；普通台 6 秒。
+     * 黑屏 3 秒切走；4K/8K 硬解台 8 秒；普通台网络阶段 12 秒。
      * 首帧以真实视频尺寸出现为准，位置前进不算出画。
      */
     fun noFirstFrameThreshold(uhd: Boolean, softActual: Boolean): Long =
@@ -43,22 +57,56 @@ object LiveStallPolicy {
         noFirstFrameMs: Long = NO_FIRST_FRAME_MS,
         bufferingMs: Long = BUFFERING_MS,
         positionStallMs: Long = POSITION_STALL_MS,
+        bufferedAheadSec: Double = -1.0,
+        waterGrowing: Boolean = false,
+        softActual: Boolean = false,
+        uhd: Boolean = false,
     ): Verdict {
         if (pausedByUser || playStartedAtMs <= 0) return Verdict.OK
+        val softUhd = softActual && uhd
+        // 1 水位判定：水位在涨就不判死（软解黑屏阈值 3 秒
+        // 不适用，水位涨也照切硬解）；硬上限防无限等。
+        val softFast = noFirstFrameMs <= NO_FIRST_FRAME_SOFT_MS
         if (!hasFirstFrame && nowMs - playStartedAtMs >= noFirstFrameMs) {
-            return Verdict.NO_FIRST_FRAME
+            val alive = !softFast && LiveBufferPolicy.waterAlive(
+                bufferedAheadSec, waterGrowing,
+                nowMs - playStartedAtMs,
+            )
+            if (!alive) return Verdict.NO_FIRST_FRAME
         }
+        val bufferingThreshold = if (softUhd) {
+            minOf(bufferingMs, SOFT_UHD_BUFFERING_MS)
+        } else bufferingMs
         if (buffering && bufferingSinceMs > 0 &&
-            nowMs - bufferingSinceMs >= bufferingMs
-        ) return Verdict.BUFFERING
+            nowMs - bufferingSinceMs >= bufferingThreshold
+        ) {
+            // 软解 UHD 缓冲且水位不涨：解码跟不上，快速判；
+            // 水位在涨说明数据在来，仍按水位续命不误判
+            val alive = LiveBufferPolicy.waterAlive(
+                bufferedAheadSec, waterGrowing,
+                nowMs - bufferingSinceMs,
+            )
+            if (!alive) return Verdict.BUFFERING
+        }
+        val stallThreshold = if (softUhd) {
+            minOf(positionStallMs, SOFT_UHD_STALL_MS)
+        } else positionStallMs
         if (hasFirstFrame && !buffering && lastProgressAtMs > 0 &&
-            nowMs - lastProgressAtMs >= positionStallMs
-        ) return Verdict.POSITION_STALL
+            nowMs - lastProgressAtMs >= stallThreshold
+        ) {
+            // 软解 UHD 画面停滞：水位够/在涨也渲染不动，
+            // 不用水位续命，3 秒切回硬解
+            val alive = !softUhd && LiveBufferPolicy.waterAlive(
+                bufferedAheadSec, waterGrowing,
+                nowMs - lastProgressAtMs,
+            )
+            if (!alive) return Verdict.POSITION_STALL
+        }
         return Verdict.OK
     }
 
     /** 恢复顺序：切引擎 → 同台下一条未试线路 → 换台。 */
-    enum class Recovery { SWITCH_ENGINE, SWITCH_LINE, NEXT_CHANNEL, GIVE_UP }
+    enum class Recovery { SWITCH_ENGINE, SWITCH_LINE, NEXT_CHANNEL, GIVE_UP, RECONNECT_SAME }
 
     fun recovery(
         enginesLeft: Boolean,
@@ -70,6 +118,83 @@ object LiveStallPolicy {
         autoAdvanceLeft -> Recovery.NEXT_CHANNEL
         else -> Recovery.GIVE_UP
     }
+
+    /** 失败分工：源/网络卡不切解码，解码真错误才切引擎/翻转。 */
+    enum class FailureKind { NETWORK_SOURCE, DECODE }
+
+    fun failureKind(
+        reason: String, softActual: Boolean,
+        hasEnoughData: Boolean = true,
+    ): FailureKind {
+        val s = reason.lowercase()
+        // 4 错误分类收紧：解析/容器/malformed 多半是源分片
+        // 截断/清单问题，默认归源/缓冲，不触发翻转切引擎；
+        // 只有解码器明确报错且已下到足够数据才归解码。
+        val explicitDecode = listOf(
+            "decoder_init", "decoding_format", "mediacodec",
+            "decoder", "解码器", "hwdec", "avcodec", "内核初始化",
+        ).any { it in s }
+        val decode = softActual && ("黑屏" in s || "无首帧" in s) ||
+            "软解黑屏" in s || "软解停滞" in s || "黑屏" in s ||
+            (explicitDecode && hasEnoughData)
+        return if (decode) FailureKind.DECODE
+        else FailureKind.NETWORK_SOURCE
+    }
+
+    /**
+     * 分阶段恢复：网络/源卡跳过切引擎，先同台未试线路，
+     * 再重连/换台（由调用方按 NETWORK_* 节奏）；解码真错误
+     * 保持切引擎 → 切线 → 换台。
+     */
+    fun recoveryFor(
+        kind: FailureKind,
+        enginesLeft: Boolean,
+        untriedSameNameLines: Int,
+        autoAdvanceLeft: Boolean,
+        sameLineReconnectsLeft: Int =
+            LiveBufferPolicy.SAME_LINE_RECONNECTS,
+    ): Recovery = when (kind) {
+        // 3 同台不跑台：原地重连同线→切同台线→停本台
+        FailureKind.NETWORK_SOURCE -> when {
+            sameLineReconnectsLeft > 0 -> Recovery.RECONNECT_SAME
+            untriedSameNameLines > 0 -> Recovery.SWITCH_LINE
+            else -> Recovery.GIVE_UP
+        }
+        FailureKind.DECODE ->
+            recovery(enginesLeft, untriedSameNameLines, autoAdvanceLeft)
+    }
+
+    /**
+     * 1.0.25 容器不支持快速恢复（真机 631 反复
+     * ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED 黑屏）：
+     * 容器错误同线重连必再错，不走源卡的同台重连 2 次；
+     * 先换引擎（MPV/IJK FFmpeg 嗅探面更宽，同一线常能
+     * 播），引擎试完再切同台未试线路，都没有停本台。
+     */
+    fun isContainerError(reason: String): Boolean {
+        val s = reason.lowercase()
+        return "parsing_container" in s ||
+            "container_unsupported" in s ||
+            "容器不支持" in s
+    }
+
+    fun containerRecovery(
+        enginesLeft: Boolean, untriedSameNameLines: Int,
+    ): Recovery = when {
+        enginesLeft -> Recovery.SWITCH_ENGINE
+        untriedSameNameLines > 0 -> Recovery.SWITCH_LINE
+        else -> Recovery.GIVE_UP
+    }
+
+    fun autoAdvanceCap(kind: FailureKind, channelCount: Int): Int =
+        minOf(
+            if (kind == FailureKind.NETWORK_SOURCE) {
+                NETWORK_AUTO_ADVANCE_CAP
+            } else {
+                DECODE_AUTO_ADVANCE_CAP
+            },
+            (channelCount - 1).coerceAtLeast(0),
+        )
 }
 
 /**

@@ -21,8 +21,8 @@ android {
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         minSdk = 26
         targetSdk = 35
-        versionCode = 114
-        versionName = "1.0.14"
+        versionCode = 126
+        versionName = "1.0.26"
     }
 
     signingConfigs {
@@ -62,6 +62,18 @@ android {
         }
     }
 
+    // 1.0.15 ABI split（第11项）：通用包 + arm64 lean 包 +
+    // armeabi-v7a 包三产物同版本同签名。lean 只带 arm64
+    // 原生库，体积约减半（实测见清单）；正式分发仍以通用包
+    // 为准，lean 供 arm64 盒子自用，装错 ABI 系统会拒绝。
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a")
+            isUniversalApk = true
+        }
+    }
     flavorDimensions += "form"
     productFlavors {
         create("tv") {

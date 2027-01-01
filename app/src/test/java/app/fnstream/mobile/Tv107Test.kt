@@ -8,12 +8,14 @@ import org.junit.Test
 class Tv107Test {
 
     @Test
-    fun themesTwoNewLightPlusCinema() {
-        // 1.0.9 只留三套内置，1.0.13 加自定义；旧浅色迁移深蓝灰
-        assertEquals(4, TvTheme.entries.size)
-        assertEquals(TvTheme.DEEP_BLUE_GRAY, TvTheme.fromKey("ice_blue"))
-        assertEquals(TvTheme.CINEMA, TvTheme.fromKey(null))
-        assertEquals(TvTheme.CINEMA, TvTheme.fromKey("bogus"))
+    fun onlyFongmiTheme() {
+        // 1.0.17 现有主题全部去掉，只留 FongMi 绿，旧偏好全迁移
+        assertEquals(1, TvTheme.entries.size)
+        assertEquals("FongMi 绿", TvTheme.FONGMI.label)
+        assertEquals(TvTheme.FONGMI, TvTheme.fromKey("cinema"))
+        assertEquals(TvTheme.FONGMI, TvTheme.fromKey("liquid_glass"))
+        assertEquals(TvTheme.FONGMI, TvTheme.fromKey(null))
+        assertEquals(TvTheme.FONGMI, TvTheme.fromKey("bogus"))
     }
 
     @Test

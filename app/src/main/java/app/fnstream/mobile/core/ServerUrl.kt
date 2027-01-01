@@ -71,6 +71,51 @@ object ServerUrl {
         return ha.isNotEmpty() && ha == hostOf(b)
     }
 
+    private data class Origin(val scheme: String, val host: String, val port: Int)
+
+    private fun originOf(url: String): Origin? {
+        val uri = try { URI(url) } catch (_: Exception) { return null }
+        val scheme = uri.scheme?.lowercase() ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        val host = uri.host?.lowercase() ?: return null
+        val port = when {
+            uri.port != -1 -> uri.port
+            scheme == "https" -> 443
+            else -> 80
+        }
+        return Origin(scheme, host, port)
+    }
+
+    /**
+     * 令牌可否发往 url（1.0.15 修「令牌降级带出」）：
+     * 同 host 且 scheme 不降级（https 的令牌绝不发 http）、
+     * 端口须一致，唯一例外飞牛 5666(http)->5667(https) 升级对。
+     * 旧 sameHost 只比 host，https://NAS:5667 的设备令牌会被
+     * 带到 http://NAS:任意端口，明文可截获。
+     */
+    fun canSendToken(base: String, url: String): Boolean {
+        val b = originOf(base) ?: return false
+        val u = originOf(url) ?: return false
+        if (b.host != u.host) return false
+        if (b.scheme == "https" && u.scheme == "http") return false
+        if (b.port == u.port) return true
+        // 飞牛升级对：base http:5666，目标 https:5667
+        return b.scheme == "http" && b.port == 5666 &&
+            u.scheme == "https" && u.port == 5667
+    }
+
+    /**
+     * 重定向可否跟随并继续带凭证（1.0.15）：同 host 且不降级；
+     * http:5666 -> https:5667 是 NAS 正常升级跳转，必须放行；
+     * https -> http 一律拦截（降级带令牌/密码）。
+     */
+    fun canFollowRedirect(currentBase: String, nextBase: String): Boolean {
+        val c = originOf(currentBase) ?: return false
+        val n = originOf(nextBase) ?: return false
+        if (c.host != n.host) return false
+        return !(c.scheme == "https" && n.scheme == "http")
+    }
+
     /**
      * 解析重定向 Location，返回 (新 base, 新 path)。
      * 关键：绝对 Location 的 scheme/host/port 必须保留——NAS 常把

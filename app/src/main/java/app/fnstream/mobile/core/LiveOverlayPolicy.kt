@@ -66,7 +66,21 @@ object LiveOverlayPolicy {
         scheduledGeneration: Int,
         currentGeneration: Int,
     ): Boolean =
-        controlsVisible && isPlaying &&
+        // 1.0.17 修「直播菜单粘住不消失」：自动隐藏不再以
+        // isPlaying 为门——缓冲/暂停/原生引擎未报播放中时
+        // 菜单同样到期收起，不长期盖画面。isPlaying 保留
+        // 参数兼容旧调用与单测签名，不再参与判定。
+        controlsVisible &&
             !channelMenuOpen && !epgOpen && !trackOpen &&
             scheduledGeneration == currentGeneration
+
+    /**
+     * 1.0.17「直播不自动弹出菜单」：底部菜单（含其上方进度条）
+     * 只由菜单键调出。切台/切线/重连/自动换台/选台播放后
+     * 一律收起菜单，频道浮层（台号+台名）不受影响。
+     */
+    fun controlsAfterPlayAt(): Boolean = false
+
+    /** 菜单键是唯一能把隐藏菜单调出的键；其余键永不调出。 */
+    fun keyOpensControls(isMenuKey: Boolean): Boolean = isMenuKey
 }

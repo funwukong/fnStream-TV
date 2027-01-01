@@ -184,9 +184,14 @@ object Perf {
 object PerfPolicy {
     data class BufferTier(val minMs: Int, val maxMs: Int, val startMs: Int, val rebufferMs: Int)
     // 点播：起播门槛 2.5s->0.8s，重缓冲 5s->2s；大缓冲上限保留抗真4K抖动
-    fun bufferTier(live: Boolean): BufferTier =
-        if (live) BufferTier(15_000, 60_000, 500, 1_500)
-        else BufferTier(30_000, 120_000, 800, 2_000)
+    fun bufferTier(
+        live: Boolean,
+        mode: LiveBufferPolicy.Mode = LiveBufferPolicy.Mode.STABLE,
+    ): BufferTier =
+        if (live) {
+            val p = LiveBufferPolicy.profile(mode)
+            BufferTier(p.minBufferMs, p.maxBufferMs, p.startMs, p.rebufferMs)
+        } else BufferTier(30_000, 120_000, 800, 2_000)
     // 多候选时单候选 3s 放弃换下一张（旧 8s 串行最坏几十秒）；单候选保留 8s
     fun posterCandidateTimeoutMs(candidateCount: Int): Long =
         if (candidateCount > 1) 3_000L else 8_000L

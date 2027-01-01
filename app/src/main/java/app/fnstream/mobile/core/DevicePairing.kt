@@ -70,7 +70,13 @@ object DevicePaths {
         return base.trimEnd('/') + mapPath(rel, mode)
     }
 
-    /** 同主机绝对 URL：保留其 scheme/host/port 与 query/fragment，只改写路径段。 */
+    /**
+     * 同主机绝对 URL：路径改写且 origin 归一到 base 的
+     * scheme/host/port（1.0.15）。服务端返回 http://IP:5666 的
+     * 海报/播放地址而 base 是 https://IP:5667 时，旧版保留
+     * http origin 并带设备令牌明文发出；归一后令牌只走 base
+     * origin，不降级。query/fragment 保留。
+     */
     private fun rewriteAbsolute(base: String, url: String): String {
         val uri = try {
             URI(url)
@@ -104,10 +110,15 @@ object DevicePaths {
                     DEVICE_PREFIX + stripped
             else -> return url
         }
-        val hostPart = if (host.contains(':')) "[$host]" else host
+        val baseUri = try { URI(base) } catch (_: Exception) { null }
+        val outScheme = baseUri?.scheme?.lowercase()
+            ?: uri.scheme?.lowercase() ?: "http"
+        val outHost = baseUri?.host ?: host
+        val hostPart = if (outHost.contains(':')) "[$outHost]" else outHost
+        val outPort = baseUri?.port ?: uri.port
         return buildString {
-            append(uri.scheme?.lowercase() ?: "http").append("://").append(hostPart)
-            if (uri.port != -1) append(':').append(uri.port)
+            append(outScheme).append("://").append(hostPart)
+            if (outPort != -1) append(':').append(outPort)
             append(path)
             if (!uri.rawQuery.isNullOrEmpty()) append('?').append(uri.rawQuery)
             if (!uri.rawFragment.isNullOrEmpty()) append('#').append(uri.rawFragment)
@@ -120,7 +131,7 @@ object DevicePaths {
      * mode=relay 是网关形态 cookie，非凭证。
      */
     fun authHeaders(session: Session, url: String): Map<String, String> {
-        if (!ServerUrl.sameHost(session.base, url)) return emptyMap()
+        if (!ServerUrl.canSendToken(session.base, url)) return emptyMap()
         return when (session.mode) {
             SessionMode.DEVICE -> mapOf(
                 HEADER to session.token,
@@ -175,7 +186,7 @@ fun authInterceptor(session: Session): Interceptor = Interceptor { chain ->
         .removeHeader("Cookie")
     DevicePaths.authHeaders(session, request.url.toString())
         .forEach { (name, value) -> builder.header(name, value) }
-    if (!ServerUrl.sameHost(session.base, request.url.toString())) {
+    if (!ServerUrl.canSendToken(session.base, request.url.toString())) {
         // 直连图床防盗链兜底：Referer 只给图床自身源站，不带 NAS 地址。
         builder.header(
             "Referer",

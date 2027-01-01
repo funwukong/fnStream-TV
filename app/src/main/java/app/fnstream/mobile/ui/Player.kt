@@ -74,11 +74,15 @@ import app.fnstream.mobile.core.FnApi
 import app.fnstream.mobile.core.LineChoice
 import app.fnstream.mobile.core.MediaItem
 import app.fnstream.mobile.core.PlaySession
+import app.fnstream.mobile.core.PlaybackMenuPolicy
 import app.fnstream.mobile.core.Session
 import app.fnstream.mobile.core.SeekScrub
 import app.fnstream.mobile.core.ShortDrama
 import app.fnstream.mobile.core.TimedCache
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -115,7 +119,11 @@ fun PlayerScreen(
     var showEpisodes by remember { mutableStateOf(false) }
     var showLines by remember { mutableStateOf(false) }
     var showSpeed by remember { mutableStateOf(false) }
-    var controlsVisible by remember { mutableStateOf(true) }
+    // 1.0.18 点播菜单与直播统一：进点播默认无菜单，只有菜单键调出
+    var controlsVisible by remember {
+        mutableStateOf(PlaybackMenuPolicy.initialControlsVisible())
+    }
+    var controlsInteraction by remember { mutableIntStateOf(0) }
     var manifestRetried by remember { mutableStateOf(false) }
     var showTracks by remember { mutableStateOf(false) }
     val playerPrefs = remember {
@@ -284,7 +292,9 @@ fun PlayerScreen(
         scrubTargetSec = SeekScrub.step(
             scrubTargetSec ?: positionSec, direction, repeatCount, durationSec,
         )
-        controlsVisible = true
+        // 1.0.18 与直播统一：scrub 不调出菜单，目标由中央浮层显示
+        controlsVisible =
+            PlaybackMenuPolicy.controlsAfterScrub(controlsVisible)
     }
     LaunchedEffect(scrubTargetSec) {
         if (scrubTargetSec != null) {
@@ -303,12 +313,12 @@ fun PlayerScreen(
             if (playEngine == PlayEngine.EXO) player.pause()
             else nativeController.pause()
             isPlaying = false
-            stallHint = "已暂停 · 按 OK 继续播放"
+            stallHint = "" // 1.0.17 点播去掉 OK/暂停提示，功能保留
         } else {
             if (playEngine == PlayEngine.EXO) player.play()
             else nativeController.play()
             isPlaying = true
-            stallHint = "播放中"
+            stallHint = ""
         }
     }
 
@@ -328,10 +338,17 @@ fun PlayerScreen(
             ps.durationSec
         }
         if (pos > 0) {
-            scope.launch {
-                api.reportProgress(
-                    session, ps.itemGuid, ps.mediaGuid, ps.videoGuid, pos, dur
-                )
+            // 1.0.15 修「续播收尾丢进度」：退出时 onDispose 里
+            // report() 用 rememberCoroutineScope 发请求，组合
+            // 销毁随即取消该 scope，最后一报常被取消。用独立
+            // SupervisorJob 作用域发收尾上报，不随页面销毁取消。
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                runCatching {
+                    api.reportProgress(
+                        session, ps.itemGuid, ps.mediaGuid,
+                        ps.videoGuid, pos, dur,
+                    )
+                }
             }
         }
     }
@@ -559,6 +576,9 @@ fun PlayerScreen(
             override fun onTracksChanged(
                 tracks: androidx.media3.common.Tracks,
             ) {
+                HiFiProbe.applyQualityLock(
+                    player, tracks, PlaybackPrefs.qualityLock(context),
+                )
                 // DV 路径判定（1.0.13）：整次只选一条路径
                 var profile = 0
                 for (group in tracks.groups) {
@@ -870,30 +890,46 @@ fun PlayerScreen(
             episodeBanner = ""
         }
     }
-    // 弹层关闭焦点恢复到播放按钮；控制显隐与自动隐藏
-    LaunchedEffect(controlsVisible, anySheet, isPlaying, scrubTargetSec != null) {
+    // 菜单焦点落点：菜单开回原菜单按钮（稳定 ID），无记录回
+    // 倍速钮；菜单关落根节点（OK 暂停/菜单键/左右 scrub）
+    LaunchedEffect(controlsVisible, anySheet) {
         if (anySheet) return@LaunchedEffect
         if (controlsVisible) {
             runCatching {
-                if (scrubTargetSec != null) {
-                    seekFocus.requestFocus()
-                } else {
-                    // 回原菜单按钮（稳定 ID），无记录回倍速钮
-                    val target = app.fnstream.mobile.core
-                        .FocusRestorePolicy.pickRestore(
-                            lastMenuFocusId,
-                            menuFocus.keys.toList(),
-                            fallbackId = "menu:speed",
-                        )
-                    (target?.let { menuFocus[it] } ?: playFocus)
-                        .requestFocus()
-                }
-            }
-            if (isPlaying && error.isEmpty() && scrubTargetSec == null) {
-                delay(6000)
-                controlsVisible = false
+                val target = app.fnstream.mobile.core
+                    .FocusRestorePolicy.pickRestore(
+                        lastMenuFocusId,
+                        menuFocus.keys.toList(),
+                        fallbackId = "menu:speed",
+                    )
+                (target?.let { menuFocus[it] } ?: playFocus)
+                    .requestFocus()
             }
         } else {
+            runCatching { rootFocus.requestFocus() }
+        }
+    }
+    // 1.0.18 菜单自动隐藏与直播统一：6 秒到期收起，不以播放中
+    // 为门（暂停/缓冲同样收起）；弹层开着/正在拉进度不隐藏，
+    // 菜单内有按键重新计时，旧计时不误杀。
+    LaunchedEffect(
+        controlsVisible, anySheet, scrubTargetSec != null,
+        controlsInteraction,
+    ) {
+        if (!controlsVisible || error.isNotEmpty()) {
+            return@LaunchedEffect
+        }
+        val generation = controlsInteraction
+        delay(6000)
+        if (PlaybackMenuPolicy.shouldAutoHideControls(
+                controlsVisible = controlsVisible,
+                sheetOpen = anySheet,
+                scrubbing = scrubTargetSec != null,
+                scheduledGeneration = generation,
+                currentGeneration = controlsInteraction,
+            )
+        ) {
+            controlsVisible = false
             runCatching { rootFocus.requestFocus() }
         }
     }
@@ -950,6 +986,7 @@ fun PlayerScreen(
                 if (event.type != KeyEventType.KeyDown) {
                     return@onPreviewKeyEvent false
                 }
+                if (controlsVisible) controlsInteraction++
                 when (event.key.nativeKeyCode) {
                     // 菜单键（含部分盒子映射 BUTTON_MODE）调出/关闭底部菜单
                     KeyEvent.KEYCODE_MENU,
@@ -1021,7 +1058,12 @@ fun PlayerScreen(
                             }
                             true
                         } else if (!controlsVisible) {
-                            controlsVisible = true; true
+                            // 1.0.18 与直播统一：上下键不调出菜单，
+                            // 只有菜单键调出；吞掉防焦点乱跑
+                            controlsVisible =
+                                PlaybackMenuPolicy
+                                    .controlsAfterDirection(controlsVisible)
+                            true
                         } else {
                             false
                         }
@@ -1238,6 +1280,66 @@ fun PlayerScreen(
                     if (dvPathText.isNotEmpty()) {
                         Text(dvPathText, color = TextMain)
                     }
+                    if (playEngine == PlayEngine.EXO && videoFormat != null) {
+                        val vf = videoFormat
+                        val kind = app.fnstream.mobile.core.HiFi.hdrKind(
+                            vf.sampleMimeType, vf.codecs,
+                            vf.colorInfo?.colorTransfer ?: 0,
+                            vf.colorInfo?.colorSpace ?: 0,
+                        )
+                        Text(
+                            "真实画质：" + app.fnstream.mobile.core.HiFi
+                                .diagLine(
+                                    currentTitle, vf.width, vf.height,
+                                    vf.bitrate, vf.frameRate, kind,
+                                    DecodeSelect.describe(decoderName),
+                                    dropped,
+                                ),
+                            color = TextMain,
+                        )
+                        Text(
+                            app.fnstream.mobile.core.HiFi.hdrOutputCheck(
+                                kind, HiFiProbe.displayHdrTypes(context),
+                                vf.colorInfo?.colorSpace ?: 0,
+                                vf.colorInfo?.colorTransfer ?: 0,
+                            ),
+                            color = TextMain,
+                        )
+                        val af = player.currentTracks.groups
+                            .firstOrNull {
+                                it.type ==
+                                    androidx.media3.common.C.TRACK_TYPE_AUDIO &&
+                                    it.isSelected
+                            }?.let { g ->
+                                (0 until g.length).firstOrNull {
+                                    g.isTrackSelected(it)
+                                }?.let { g.getTrackFormat(it) }
+                            }
+                        if (af != null) {
+                            Text(
+                                app.fnstream.mobile.core.HiFi.audioPath(
+                                    af.sampleMimeType, af.channelCount,
+                                    HiFiProbe.audioEncodings(context),
+                                    PlaybackPrefs.audioPref(context),
+                                ),
+                                color = TextMain,
+                            )
+                        }
+                        val prof = app.fnstream.mobile.core.HiFi
+                            .dvProfile(vf.codecs)
+                        if (prof > 0) {
+                            Text(
+                                app.fnstream.mobile.core.HiFi
+                                    .dvProfileVerdict(
+                                        prof, true,
+                                        DolbyVisionProbe
+                                            .capability(context)
+                                            .nativeDecoder,
+                                    ),
+                                color = TextMain,
+                            )
+                        }
+                    }
                     Text(
                         "HLS 广告拦截：" +
                             if (PlaybackPrefs.hlsAdBlock(context)) {
@@ -1306,11 +1408,6 @@ fun PlayerScreen(
                         color = Color.White,
                         style = MaterialTheme.typography.headlineMedium,
                     )
-                    Text(
-                        "左右继续拉动 · 停手或 OK 落点 · 返回取消",
-                        color = Color(0xFFD6DEE8),
-                        style = MaterialTheme.typography.bodyMedium,
-                    )
                 }
             }
         }
@@ -1320,7 +1417,7 @@ fun PlayerScreen(
                     Modifier
                         .fillMaxWidth()
                         .background(Color(0x80141418))
-                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
@@ -1333,51 +1430,39 @@ fun PlayerScreen(
                             currentTitle
                         },
                         color = Color.White,
-                        style = MaterialTheme.typography.titleMedium,
+                        style = MaterialTheme.typography.titleLarge,
                         maxLines = 1,
                         modifier = Modifier.weight(1f),
                     )
                 }
                 Spacer(Modifier.weight(1f))
+                // 1.0.18 点播菜单与直播统一：底部黑条，进度条在
+                // 菜单行上方，进度条时间保留、菜单不重复显时间
                 Column(
                     Modifier
                         .fillMaxWidth()
-                        .background(Color(0x80141418))
-                        .padding(horizontal = 16.dp, vertical = 8.dp)
+                        .background(Color(0xE6000000))
+                        .padding(horizontal = 20.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
-                    ) {
-                        Text(
-                            if (isPlaying) "▶ 播放中 · OK 暂停" else "⏸ 已暂停 · OK 播放",
-                            color = Color.White,
-                        )
-                        Text(
-                            "${formatTime(scrubTargetSec ?: positionSec)} / ${formatTime(durationSec)}" +
-                                if (scrubTargetSec != null) " · 拉动中，停手/OK 落点" else "",
-                            color = if (scrubTargetSec != null) Accent else Color.White,
-                        )
-                        Spacer(Modifier.weight(1f))
-                        if (currentEpisode > 0) {
-                            TvButton("上一集", onClick = {
-                                playEpisode(currentEpisode - 1)
-                            })
-                        }
-                        if (currentEpisode in 0 until episodes.lastIndex) {
-                            TvButton("下一集", onClick = {
-                                playEpisode(currentEpisode + 1)
-                            })
-                        }
-                    }
-                    // 进度条区菜单（遥控左右可达）：选集/线路/倍速/字幕/音轨/跳过片尾/全屏
+                    SeekBar(
+                        positionSec = scrubTargetSec ?: positionSec,
+                        durationSec = durationSec,
+                        scrubbing = scrubTargetSec != null,
+                        focusRequester = seekFocus,
+                        onPreview = { scrubTargetSec = it },
+                        onStep = { dir, repeat -> scrubStep(dir, repeat) },
+                        onCommit = { commitScrub(it) },
+                    )
+                    // 菜单行（与直播同形态紧凑按钮）：选集/线路/倍速/
+                    // 字幕/音轨/跳过片尾/引擎/解码/缩放/信息/上下集
                     LazyRow(
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         if (episodes.isNotEmpty()) {
                             item {
-                                TvButton(
+                                LiveMenuButton(
                                     "选集",
                                     onClick = { showEpisodes = true },
                                     focusRequester = menuRequester("menu:episodes"),
@@ -1388,7 +1473,7 @@ fun PlayerScreen(
                         }
                         if ((playSession?.lines?.size ?: 0) > 1) {
                             item {
-                                TvButton(
+                                LiveMenuButton(
                                     "线路",
                                     onClick = { showLines = true },
                                     focusRequester = menuRequester("menu:lines"),
@@ -1398,7 +1483,7 @@ fun PlayerScreen(
                             }
                         }
                         item {
-                            TvButton(
+                            LiveMenuButton(
                                 "倍速 ${speed}x",
                                 onClick = { showSpeed = true },
                                 focusRequester = playFocus,
@@ -1410,7 +1495,7 @@ fun PlayerScreen(
                             )
                         }
                         item {
-                            TvButton(
+                            LiveMenuButton(
                                 "字幕",
                                 onClick = {
                                     trackFilter = 1; showTracks = true
@@ -1421,7 +1506,7 @@ fun PlayerScreen(
                             )
                         }
                         item {
-                            TvButton(
+                            LiveMenuButton(
                                 "音轨",
                                 onClick = {
                                     trackFilter = 2; showTracks = true
@@ -1432,7 +1517,7 @@ fun PlayerScreen(
                             )
                         }
                         item {
-                            TvButton(
+                            LiveMenuButton(
                                 "跳过片尾",
                                 onClick = { showSkip = true },
                                 focusRequester = menuRequester("menu:skip"),
@@ -1441,7 +1526,7 @@ fun PlayerScreen(
                             )
                         }
                         item {
-                            TvButton(
+                            LiveMenuButton(
                                 "引擎 ${playEngine.label}",
                                 onClick = {
                                     if (hasFirstFrame || isPlaying) {
@@ -1462,9 +1547,9 @@ fun PlayerScreen(
                             )
                         }
                         item {
-                            TvButton(
+                            LiveMenuButton(
                                 "解码 ${decodeMode.label}",
-                                selected = decodeMode != DecodeMode.HARDWARE_FIRST,
+                                accent = decodeMode != DecodeMode.HARDWARE_FIRST,
                                 onClick = {
                                     decodeMode = decodeMode.next()
                                     decodeDegraded = false
@@ -1476,13 +1561,13 @@ fun PlayerScreen(
                             )
                         }
                         item {
-                            TvButton(
+                            LiveMenuButton(
                                 "缩放 ${PlaybackPrefs.scaleLabel(aspectMode)}",
                                 onClick = {
                                     if (shortDrama) {
                                         stallHint =
                                             "短剧竖屏完整显示，缩放不生效"
-                                        return@TvButton
+                                        return@LiveMenuButton
                                     }
                                     aspectMode = (aspectMode + 1) % 3
                                     PlaybackPrefs.saveScaleMode(
@@ -1496,23 +1581,27 @@ fun PlayerScreen(
                             )
                         }
                         item {
-                            TvButton(
+                            LiveMenuButton(
                                 "信息",
-                                selected = showInfo,
+                                accent = showInfo,
                                 onClick = { showInfo = !showInfo },
                             )
                         }
+                        if (currentEpisode > 0) {
+                            item {
+                                LiveMenuButton("上一集", onClick = {
+                                    playEpisode(currentEpisode - 1)
+                                })
+                            }
+                        }
+                        if (currentEpisode in 0 until episodes.lastIndex) {
+                            item {
+                                LiveMenuButton("下一集", onClick = {
+                                    playEpisode(currentEpisode + 1)
+                                })
+                            }
+                        }
                     }
-                    Spacer(Modifier.height(6.dp))
-                    SeekBar(
-                        positionSec = scrubTargetSec ?: positionSec,
-                        durationSec = durationSec,
-                        scrubbing = scrubTargetSec != null,
-                        focusRequester = seekFocus,
-                        onPreview = { scrubTargetSec = it; controlsVisible = true },
-                        onStep = { dir, repeat -> scrubStep(dir, repeat) },
-                        onCommit = { commitScrub(it) },
-                    )
                 }
             }
         }
@@ -1761,9 +1850,10 @@ fun PlayerScreen(
 }
 
 /**
- * 可拉动进度条（1.0.7）：遥控聚焦后左右拉动预览、OK 落点；
- * 触摸/鼠标可拖动或点按定位，松手落点。叠视频层保留深色底，
- * 进度色随主题 accent。
+ * 可拉动进度条（1.0.7，1.0.18 与直播进度行统一）：
+ * 时间—进度条—总时长同一行（直播同形态），进度条在菜单行
+ * 上方，时间只在此处保留、菜单不重复。遥控聚焦后左右拉动
+ * 预览、OK 落点；触摸/鼠标可拖动或点按定位，松手落点。
  */
 @Composable
 private fun SeekBar(
@@ -1778,23 +1868,18 @@ private fun SeekBar(
     var focused by remember { mutableStateOf(false) }
     val latestPosition by androidx.compose.runtime.rememberUpdatedState(positionSec)
     val fraction = SeekScrub.secToFraction(positionSec, durationSec)
-    Column(Modifier.fillMaxWidth()) {
-        Row(Modifier.fillMaxWidth()) {
-            Text(
-                formatTime(positionSec),
-                color = if (scrubbing || focused) Accent else Color.White,
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            Spacer(Modifier.weight(1f))
-            Text(
-                if (focused) "左右拉动 · OK 落点" else formatTime(durationSec),
-                color = Color(0xFFD6DEE8),
-                style = MaterialTheme.typography.bodyMedium,
-            )
-        }
-        Spacer(Modifier.height(4.dp))
+    Row(
+        Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(14.dp),
+    ) {
+        Text(
+            formatTime(positionSec),
+            color = if (scrubbing || focused) Accent else Color.White,
+            style = MaterialTheme.typography.bodyMedium,
+        )
         Box(
-            Modifier.fillMaxWidth()
+            Modifier.weight(1f)
                 .height(if (focused || scrubbing) 22.dp else 14.dp)
                 .focusRequester(focusRequester)
                 .onPreviewKeyEvent { event ->
@@ -1845,15 +1930,16 @@ private fun SeekBar(
         ) {
             Box(
                 Modifier.fillMaxWidth()
-                    .height(if (focused || scrubbing) 8.dp else 5.dp)
+                    .height(if (focused || scrubbing) 8.dp else 3.dp)
                     .background(Color(0x66FFFFFF),
-                        androidx.compose.foundation.shape.RoundedCornerShape(4.dp))
+                        androidx.compose.foundation.shape.RoundedCornerShape(2.dp))
             )
             Box(
                 Modifier.fillMaxWidth(fraction.coerceAtLeast(0.001f))
-                    .height(if (focused || scrubbing) 8.dp else 5.dp)
-                    .background(Accent,
-                        androidx.compose.foundation.shape.RoundedCornerShape(4.dp))
+                    .height(if (focused || scrubbing) 8.dp else 3.dp)
+                    .background(
+                        if (focused || scrubbing) Accent else Color.White,
+                        androidx.compose.foundation.shape.RoundedCornerShape(2.dp))
             )
             // 拖动手柄：按比例定位
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
@@ -1868,5 +1954,11 @@ private fun SeekBar(
                 )
             }
         }
+        Text(
+            formatTime(durationSec),
+            color = Color.White,
+            style = MaterialTheme.typography.bodyMedium,
+        )
     }
 }
+

@@ -34,6 +34,36 @@ object DecodePrefs {
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putString(KEY_MODE, mode.name).apply()
     }
+
+    /** 1.0.25 指定解码器名（参考 FongMi），空=不指定。 */
+    fun specifiedDecoder(context: Context): String =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .getString("specified_decoder", "") ?: ""
+
+    fun saveSpecifiedDecoder(context: Context, name: String) {
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+            .edit().putString("specified_decoder", name).apply()
+    }
+
+    /** 本机视频解码器名（硬件在前），指定解码器设置循环用。 */
+    fun videoDecoderNames(): List<String> = runCatching {
+        val list = android.media.MediaCodecList(
+            android.media.MediaCodecList.REGULAR_CODECS,
+        )
+        list.codecInfos
+            .filter { !it.isEncoder }
+            .filter { info ->
+                info.supportedTypes.any { it.startsWith("video/") }
+            }
+            .map { it.name }
+            .distinct()
+            .sortedWith(
+                compareBy(
+                    { DecodeSelect.isSoftwareDecoder(it) },
+                    { it.lowercase() },
+                ),
+            )
+    }.getOrDefault(emptyList())
 }
 
 /**
@@ -44,6 +74,11 @@ object DecodePrefs {
  *   整档失败抛错，由播放器降级链切软解重播并提示。
  * - 扩展渲染器 MODE_ON：核心（硬件）渲染器优先，扩展（如 FFmpeg
  *   软解扩展）只作补充；本包未打包扩展渲染器，不加原生库。
+ */
+/**
+ * 按解码模式建渲染器工厂（1.0.22 基线形态）：选择器按模式
+ * 过滤/排序，1.0.25 指定解码器现读偏好排第一（不存在时
+ * 按模式走）。切解码重建播放器是基线行为。
  */
 fun decodeRenderersFactory(
     context: Context,
@@ -61,6 +96,7 @@ fun decodeRenderersFactory(
                 )
                 val orderedNames = DecodeSelect.order(
                     all.map { it.name }, mode,
+                    DecodePrefs.specifiedDecoder(context),
                 )
                 val byName = all.associateBy { it.name }
                 orderedNames.mapNotNull { byName[it] }
@@ -72,16 +108,27 @@ fun decodeRenderersFactory(
  * EXO 缓冲：1.0.2 大缓冲上限抗真4K抖动；1.0.5 起播门槛分档下调
  * （点播 0.8s/直播 0.5s，旧 2.5s 人为延迟），音频走媒体流+焦点。
  */
+/** 按档建 LoadControl（1.0.22 基线：时长阈值，无字节上限钳水位）。 */
+fun buildLoadControl(
+    live: Boolean, lastRebufferCount: Int,
+    bufferMode: app.fnstream.mobile.core.LiveBufferPolicy.Mode,
+): DefaultLoadControl {
+    val tier = PerfPolicy.bufferTier(live, bufferMode)
+    val auto = DecodePolicy.exoBuffer(live, lastRebufferCount, bufferMode)
+    return DefaultLoadControl.Builder()
+        .setBufferDurationsMs(
+            tier.minMs, tier.maxMs, auto.startMs, auto.rebufferMs,
+        )
+        .build()
+}
+
 fun ExoPlayer.Builder.applyTv4kDefaults(
     live: Boolean = false, lastRebufferCount: Int = 0,
+    bufferMode: app.fnstream.mobile.core.LiveBufferPolicy.Mode =
+        app.fnstream.mobile.core.LiveBufferPolicy.Mode.STABLE,
 ): ExoPlayer.Builder {
-    val tier = PerfPolicy.bufferTier(live)
-    val auto = DecodePolicy.exoBuffer(live, lastRebufferCount)
     return setLoadControl(
-        DefaultLoadControl.Builder()
-            .setBufferDurationsMs(tier.minMs, tier.maxMs, auto.startMs, auto.rebufferMs)
-            .setPrioritizeTimeOverSizeThresholds(true)
-            .build()
+        buildLoadControl(live, lastRebufferCount, bufferMode)
     ).setAudioAttributes(
         AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
@@ -192,9 +239,9 @@ fun ExoPlayer.applyDecodeCap(
     context: Context? = null,
     mode: DecodeMode = DecodeMode.HARDWARE_FIRST,
 ) {
-    // TRACK_LIMIT 约束+放开最高码率（EasyTV 要点自研）：分辨率
-    // 按能力封顶，码率不封顶并强制最高支持档，自适应降级
-    // 由既有卡死看门狗切引擎/切线完成；软解封顶 1080。
+    // 分辨率按能力封顶，软解封顶 1080；强制最高支持档
+    // （1.0.22 基线口径，含 4K/8K 直播不降档；ABR 事后
+    // 降档与 UHD 守卫在直播层，口径不变）。
     val max = DecodeCapability.exoMaxVideoSize(
         DecodeCapProbe.cap(context),
         software = mode == DecodeMode.SOFTWARE,
@@ -202,7 +249,9 @@ fun ExoPlayer.applyDecodeCap(
     val b = trackSelectionParameters.buildUpon()
         .setMaxVideoBitrate(Int.MAX_VALUE)
         .setForceHighestSupportedBitrate(true)
+    // 无上限时清掉旧封顶（软切硬后不残留 1080 上限）
     if (max != null) b.setMaxVideoSize(max.first, max.second)
+    else b.setMaxVideoSize(Int.MAX_VALUE, Int.MAX_VALUE)
     trackSelectionParameters = b.build()
 }
 

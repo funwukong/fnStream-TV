@@ -5,17 +5,13 @@ package app.fnstream.mobile.core
  *  旧偏好迁移：浅色三套→深蓝灰，纯黑/深灰→影院，未知→影院，
  *  不白屏；自定义色/壁纸单独存键，切回内置主题不丢。 */
 enum class TvTheme(val key: String, val label: String) {
-    DEEP_BLUE_GRAY("deep_blue_gray", "深蓝灰横幅推荐"),
-    CINEMA("cinema", "影院"),
-    LIQUID_GLASS("liquid_glass", "Liquid Glass 液态玻璃"),
-    CUSTOM("custom", "自定义");
+    FONGMI("fongmi", "FongMi 绿");
 
     companion object {
-        fun fromKey(key: String?): TvTheme = when (key) {
-            "ice_blue", "rice_blue", "mist_green" -> DEEP_BLUE_GRAY
-            "pure_black_left", "dark_gray_top" -> CINEMA
-            else -> entries.firstOrNull { it.key == key } ?: CINEMA
-        }
+        // 1.0.17：现有主题全部去掉，只留 FongMi 绿；
+        // 任何旧偏好（深蓝灰/影院/Liquid Glass/自定义/未知）
+        // 一律迁移到 FongMi 绿，不崩不白屏。
+        fun fromKey(key: String?): TvTheme = FONGMI
     }
 }
 

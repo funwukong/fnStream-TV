@@ -27,13 +27,13 @@ class Tv114Test {
         assertFalse(LiveEnginePolicy.isUhd("14K台", ""))
     }
 
-    @Test fun watchdogThresholdsShortened() {
+    @Test fun watchdogThresholdsSoftFastNetworkRelaxed() {
         assertEquals(3_000L, LiveStallPolicy.noFirstFrameThreshold(true, true))
         assertEquals(3_000L, LiveStallPolicy.noFirstFrameThreshold(false, true))
-        assertEquals(4_000L, LiveStallPolicy.noFirstFrameThreshold(true, false))
-        assertEquals(6_000L, LiveStallPolicy.noFirstFrameThreshold(false, false))
-        assertEquals(7_000L, LiveStallPolicy.BUFFERING_MS)
-        assertEquals(5_000L, LiveStallPolicy.POSITION_STALL_MS)
+        assertEquals(15_000L, LiveStallPolicy.noFirstFrameThreshold(true, false)) // 1.0.21
+        assertEquals(20_000L, LiveStallPolicy.noFirstFrameThreshold(false, false)) // 1.0.21
+        assertEquals(30_000L, LiveStallPolicy.BUFFERING_MS) // 1.0.21
+        assertEquals(15_000L, LiveStallPolicy.POSITION_STALL_MS) // 1.0.21
         val t0 = 100_000L
         // 软解黑屏 3 秒判定无首帧（旧版 8 秒且位置前进误判出画）
         assertEquals(

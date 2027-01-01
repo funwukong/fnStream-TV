@@ -1,9 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- TV banner：256 规格定稿图标居中于深海军蓝底，16:9 区域适配 -->
+<!-- TV banner：1.0.20 浅绿 #CDF2CD 水流三角图标（半透明底、去边条）
+     居中于同色浅绿底，与桌面启动图标一致，16:9 区域适配 -->
 <layer-list xmlns:android="http://schemas.android.com/apk/res/android">
     <item>
         <shape android:shape="rectangle">
-            <solid android:color="#0A1428" />
+            <solid android:color="#CDF2CD" />
         </shape>
     </item>
     <item

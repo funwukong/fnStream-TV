@@ -6,17 +6,19 @@ package app.fnstream.mobile.core
  * IJK/MPV 原生引擎已内置，硬解开关跟随本模式。
  */
 enum class DecodeMode(val label: String, val desc: String) {
+    // 1.0.25 精简解码设置（参考 FongMi 只借形态）：默认硬件
+    // MediaCodec 直出；枚举名不变，旧偏好原样迁移不丢。
     HARDWARE_FIRST(
-        "硬解优先",
-        "只选硬件解码器（MediaCodec 硬件档），失败自动降级软解并提示",
+        "硬件 MediaCodec",
+        "硬件解码器直出 Surface（默认），失败自动降级软解并提示",
     ),
     AUTO(
         "自动",
         "Media3 默认顺序选解码器，解码器之间自动回退",
     ),
     SOFTWARE(
-        "软解",
-        "只选软件解码器（兼容性兜底，CPU 占用高）",
+        "FFmpeg 软解",
+        "软件解码兜底（IJK/MPV 为 FFmpeg，EXO 为软件解码器）",
     );
 
     fun next(): DecodeMode = when (this) {
@@ -74,4 +76,18 @@ object DecodeSelect {
                 names.filter { isSoftwareDecoder(it) }.ifEmpty { names }
             DecodeMode.AUTO -> names
         }
+
+    /**
+     * 1.0.25 指定解码器（参考 FongMi）：指定名在本机该编码
+     * 解码器列表里就排第一（压过硬/软模式），其余按模式排序
+     * 作回退；指定名不存在/不适用该编码时完全按模式走，
+     * 不因指定了不存在的解码器播不了。空=不指定。
+     */
+    fun order(
+        names: List<String>, mode: DecodeMode, specified: String,
+    ): List<String> {
+        val base = order(names, mode)
+        if (specified.isBlank() || specified !in names) return base
+        return listOf(specified) + base.filter { it != specified }
+    }
 }

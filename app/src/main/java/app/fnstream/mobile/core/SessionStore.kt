@@ -97,26 +97,45 @@ class SessionStore(context: Context) {
         prefs.edit().putString(KEY_RECENT, RecentCacheCodec.encode(items)).apply()
     }
 
-    /** 直接订阅列表（直播/点播多条，地址只存本机不记日志）。 */
+    /**
+     * 直接订阅列表（直播/点播多条）：1.0.15 收敛为一份
+     * Keystore 加密存储。旧版明文 direct_subs + 明文 iptv_url
+     * 两份重复存同一地址（可能带令牌）；首次读取迁移到加密
+     * 键并删除两份明文，之后只读写加密键。
+     */
     fun loadDirectSubs(): List<DirectSub> {
-        val subs = DirectSubCodec.decode(prefs.getString(KEY_DIRECT_SUBS, "") ?: "")
-        if (subs.isNotEmpty()) return subs
-        // 旧单条直播地址迁移为一条直接订阅
-        val legacy = loadIptvUrl()
-        return if (legacy.isNotEmpty()) {
-            listOf(DirectSub("legacy-live", "直播订阅", legacy, DirectSubKind.LIVE))
-        } else {
-            emptyList()
+        prefs.getString(KEY_DIRECT_SUBS_ENC, null)?.let { raw ->
+            val json = try { decrypt(raw) } catch (_: Exception) { "" }
+            return DirectSubCodec.decode(json)
         }
+        val plain = DirectSubCodec.decode(
+            prefs.getString(KEY_DIRECT_SUBS, "") ?: ""
+        )
+        val legacy = loadIptvUrl()
+        val migrated = when {
+            plain.isNotEmpty() -> plain
+            legacy.isNotEmpty() -> listOf(
+                DirectSub("legacy-live", "直播订阅", legacy, DirectSubKind.LIVE)
+            )
+            else -> emptyList()
+        }
+        if (migrated.isNotEmpty() ||
+            prefs.contains(KEY_DIRECT_SUBS) || prefs.contains(KEY_IPTV_URL)
+        ) {
+            saveDirectSubs(migrated)
+        }
+        return migrated
     }
 
     fun saveDirectSubs(subs: List<DirectSub>) {
-        prefs.edit().putString(KEY_DIRECT_SUBS, DirectSubCodec.encode(subs)).apply()
-        // 同步旧单条字段：第一条启用的直播订阅，供旧路径兜底
-        val firstLive = subs.firstOrNull {
-            it.enabled && it.kind == DirectSubKind.LIVE
-        }
-        saveIptvUrl(firstLive?.url ?: "")
+        prefs.edit()
+            .putString(
+                KEY_DIRECT_SUBS_ENC,
+                encrypt(DirectSubCodec.encode(subs)),
+            )
+            .remove(KEY_DIRECT_SUBS)
+            .remove(KEY_IPTV_URL)
+            .apply()
     }
 
     /**
@@ -179,8 +198,23 @@ class SessionStore(context: Context) {
             .apply()
     }
 
+    /**
+     * 退出/失效清除（1.0.15）：当前会话令牌 + 多服务器列表中
+     * 当前服务器条目（旧版只删当前会话，servers_enc 里同一
+     * 令牌还在，退出后仍可切回）+ 账号相关缓存（最近观看、
+     * 隐藏记录、上回直播/页面）。订阅、主题、播放设置是
+     * 本机偏好不删；证书 pin 不删（非秘密，重登免确认）。
+     */
     fun clearSession() {
-        prefs.edit().remove(KEY_SESSION).apply()
+        loadSession()?.let { removeServer(it) }
+        prefs.edit()
+            .remove(KEY_SESSION)
+            .remove(KEY_RECENT)
+            .remove(KEY_HIDDEN_RECENT)
+            .remove(KEY_LAST_LIVE_NAME)
+            .remove(KEY_LAST_LIVE_LINE)
+            .remove(KEY_LAST_SCREEN)
+            .apply()
     }
 
     fun trustedFingerprint(host: String): String? =
@@ -245,6 +279,7 @@ class SessionStore(context: Context) {
         const val KEY_STARTUP_MS = "startup_ms"
         const val KEY_RECENT = "recent_cache"
         const val KEY_DIRECT_SUBS = "direct_subs"
+        const val KEY_DIRECT_SUBS_ENC = "direct_subs_enc"
         const val KEY_LAST_SCREEN = "last_screen"
         const val KEY_LAST_LIVE_NAME = "last_live_name"
         const val KEY_LAST_LIVE_LINE = "last_live_line"

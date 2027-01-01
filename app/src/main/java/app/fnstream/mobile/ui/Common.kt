@@ -66,76 +66,26 @@ data class TvPalette(
 )
 
 fun paletteOf(theme: app.fnstream.mobile.core.TvTheme): TvPalette =
-    when (theme) {
-        app.fnstream.mobile.core.TvTheme.CINEMA -> TvPalette(
-            bg = Color(0xFF0B0B0F), surface = Color(0x661C1C22),
-            border = Color(0x33FFFFFF), accent = Color(0xFFE50914),
-            textMain = Color.White, textSub = Color(0xFFB3B3B3),
-            focusBg = Color(0xFFE50914), focusFg = Color.White,
-            focusBorder = Color.White,
-            selectedBg = Color(0xE6FFFFFF), selectedFg = Color(0xFF141418),
-            chipBg = Color(0x661C1C22), sheetBg = Color(0xF2141418),
-            cardTitleBg = Color(0xCC0B0B0F),
-            cardTitleFocused = Color(0xE67A0A12),
-            glow1 = Color(0xFFE50914), glow2 = Color(0xFF3A3A46),
-            light = false,
-        )
-        app.fnstream.mobile.core.TvTheme.DEEP_BLUE_GRAY -> TvPalette(
-            bg = Color(0xFF10161F), surface = Color(0x661B2534),
-            border = Color(0x334D6B8A), accent = Color(0xFF4DA3FF),
-            textMain = Color(0xFFF2F6FB), textSub = Color(0xFF9FB3C8),
-            focusBg = Color(0xFF1D6FD1), focusFg = Color.White,
-            focusBorder = Color.White,
-            selectedBg = Color(0xE6DCEEFF), selectedFg = Color(0xFF0E3A66),
-            chipBg = Color(0x661B2534), sheetBg = Color(0xF2141D29),
-            cardTitleBg = Color(0xCC10161F),
-            cardTitleFocused = Color(0xE61D4E89),
-            glow1 = Color(0xFF1D6FD1), glow2 = Color(0xFF24344A),
-            light = false,
-        )
-        app.fnstream.mobile.core.TvTheme.LIQUID_GLASS -> TvPalette(
-            // 真玻璃质感：深色底光晕透出，面/胶囊/卡片半透明毛玻璃
-            // 渐变+高光描边+悬浮阴影（见 GlassBrush/glass/TvButton）
-            bg = Color(0xFF06231A), surface = Color(0x40143D2C),
-            border = Color(0x59FFFFFF), accent = Color(0xFF3EE6A8),
-            textMain = Color(0xFFF2F7FB), textSub = Color(0xFFA9BCCB),
-            focusBg = Color(0xFF0B6B3A), focusFg = Color.White,
-            focusBorder = Color.White,
-            selectedBg = Color(0xE6E8FFF3), selectedFg = Color(0xFF0B3D2A),
-            chipBg = Color(0x40102E22), sheetBg = Color(0xE614202E),
-            cardTitleBg = Color(0xCC0A1F16),
-            cardTitleFocused = Color(0xE60B6B3A),
-            glow1 = Color(0xFF18C97E), glow2 = Color(0xFF12B5D6),
-            light = false, glass = true,
-        )
-        app.fnstream.mobile.core.TvTheme.CUSTOM -> {
-            // 自定义主题色派生整套调色板（全表面收口）
-            val d = app.fnstream.mobile.core.CustomTheme.derive(
-                ThemeState.customColorArgb
-            )
-            TvPalette(
-                bg = Color(d.bg), surface = Color(d.surface).copy(alpha = 0.55f),
-                border = Color(d.accent).copy(alpha = 0.35f),
-                accent = Color(d.accent),
-                textMain = Color.White, textSub = Color(0xFFB8C2CC),
-                focusBg = Color(d.focusBg), focusFg = Color(d.focusFg),
-                focusBorder = Color.White,
-                selectedBg = Color(d.selectedBg),
-                selectedFg = Color(d.selectedFg),
-                chipBg = Color(d.surface).copy(alpha = 0.55f),
-                sheetBg = Color(d.sheetBg).copy(alpha = 0.96f),
-                cardTitleBg = Color(d.bg).copy(alpha = 0.85f),
-                cardTitleFocused = Color(d.cardTitleFocused).copy(alpha = 0.9f),
-                glow1 = Color(d.glow1), glow2 = Color(d.glow2),
-                light = false,
-            )
-        }
-    }
+    // 1.0.17 FongMi 绿（参考图自研配色，不抄代码/资源）：
+    // 亮绿底、深绿条目面、白字、白框焦点，海报标题深绿条。
+    TvPalette(
+        bg = Color(0xFF2FA84F), surface = Color(0x8C1E7A38),
+        border = Color(0x66FFFFFF), accent = Color(0xFFFFD54F),
+        textMain = Color.White, textSub = Color(0xFFD8F3DC),
+        focusBg = Color(0xFF1B6B32), focusFg = Color.White,
+        focusBorder = Color.White,
+        selectedBg = Color(0xE6FFFFFF), selectedFg = Color(0xFF14532D),
+        chipBg = Color(0x8C1E7A38), sheetBg = Color(0xF21E7A38),
+        cardTitleBg = Color(0xCC1E7A38),
+        cardTitleFocused = Color(0xE61B6B32),
+        glow1 = Color(0xFF57CC6B), glow2 = Color(0xFF1E7A38),
+        light = false,
+    )
 
 /** 主题状态（1.0.7，1.0.8 恢复）：全局 mutableState，设置页切换即
  *  全表面重组；init 读持久化，set 切换并持久化。 */
 object ThemeState {
-    var theme by mutableStateOf(app.fnstream.mobile.core.TvTheme.CINEMA)
+    var theme by mutableStateOf(app.fnstream.mobile.core.TvTheme.FONGMI)
     /** 自定义主题色（ARGB），CUSTOM 主题派生调色板用。 */
     var customColorArgb by mutableStateOf(
         app.fnstream.mobile.core.CustomTheme.parseColorCode(
@@ -155,10 +105,9 @@ object ThemeState {
                 app.fnstream.mobile.core.UiThemePrefs
                     .customColorHex(context)
             ) ?: customColorArgb
-        wallpaper = app.fnstream.mobile.core.UiThemePrefs
-            .wallpaper(context)
-        wallpaperUrl = app.fnstream.mobile.core.UiThemePrefs
-            .wallpaperUrl(context)
+        // 1.0.17 壁纸 UI 已去掉，旧壁纸偏好不再生效
+        wallpaper = app.fnstream.mobile.core.Wallpaper.NONE
+        wallpaperUrl = ""
     }
 
     fun set(context: android.content.Context, next: app.fnstream.mobile.core.TvTheme) {
@@ -178,7 +127,7 @@ object ThemeState {
             return false
         }
         customColorArgb = argb
-        set(context, app.fnstream.mobile.core.TvTheme.CUSTOM)
+        set(context, app.fnstream.mobile.core.TvTheme.FONGMI)
         return true
     }
 
@@ -288,7 +237,11 @@ fun buildPosterImageLoader(
  * 另加悬浮阴影与更强高光边，卡片像浮在光晕背景上；不用实时
  * 背景模糊（海报墙滚动必卡），以渐变+描边+阴影模拟毛玻璃。
  */
-fun Modifier.glass(radius: androidx.compose.ui.unit.Dp = 20.dp): Modifier {
+fun Modifier.glass(
+    radius: androidx.compose.ui.unit.Dp = 20.dp,
+    // 1.0.19 海报卡用细边：未聚焦边缘白圈调细，不叠粗高光边
+    subtleBorder: Boolean = false,
+): Modifier {
     val shape = RoundedCornerShape(
         if (ThemeState.palette.glass) radius + 6.dp else radius
     )
@@ -299,14 +252,25 @@ fun Modifier.glass(radius: androidx.compose.ui.unit.Dp = 20.dp): Modifier {
     }
     return base.clip(shape)
         .background(GlassBrush)
-        .border(
-            if (ThemeState.palette.glass) 1.5.dp else 1.2.dp,
-            SpecularBrush, shape,
+        .then(
+            if (subtleBorder) {
+                Modifier.border(
+                    app.fnstream.mobile.core.PosterWallLayout
+                        .UNFOCUSED_BORDER_DP.dp,
+                    ThemeState.palette.border, shape,
+                )
+            } else {
+                Modifier.border(
+                    if (ThemeState.palette.glass) 1.5.dp else 1.2.dp,
+                    SpecularBrush, shape,
+                )
+            }
         )
 }
 
 /**
- * TV 大按钮：聚焦整块主题高亮底 + 对比字 + 4dp 描边 + 放大，
+ * TV 大按钮：聚焦整块主题高亮底 + 对比字 + 2dp 白描边
+ * （1.0.18 导航白圈调细，原 4dp 太粗）+ 放大，
  * 未聚焦玻璃底。selected 为当前选中态，big 为首页导航大按钮，
  * icon 为 drawable 资源（首页六按钮中文标识）。
  */
@@ -361,7 +325,7 @@ fun TvButton(
                 }
             )
             .border(
-                if (focused) 4.dp else if (p.glass) 1.5.dp else 1.dp,
+                if (focused) 2.dp else if (p.glass) 1.5.dp else 1.dp,
                 if (focused) p.focusBorder
                 else if (p.glass) Color(0x99FFFFFF) else p.border,
                 shape,
@@ -409,7 +373,8 @@ fun TvButton(
     }
 }
 
-/** TV 胶囊（分类/分组/季/收藏历史切换）：同 TvButton 强焦点，全圆角。 */
+/** TV 胶囊（分类/分组/季/收藏历史切换）：同 TvButton 强焦点
+ * （1.0.18 分类白圈调细为 2dp），全圆角。 */
 @Composable
 fun TvChip(
     text: String,
@@ -446,7 +411,7 @@ fun TvChip(
                 }
             )
             .border(
-                if (focused) 4.dp else if (p.glass) 1.5.dp else 1.dp,
+                if (focused) 2.dp else if (p.glass) 1.5.dp else 1.dp,
                 if (focused) p.focusBorder
                 else if (p.glass) Color(0x99FFFFFF) else p.border,
                 shape,
@@ -586,6 +551,11 @@ object FocusMemory {
     /** 详情页最后聚焦的动态按钮稳定 ID（从播放返回回原位）。 */
     var detailGuid: String = ""
     var detailFocusId: String = ""
+
+    fun clear() {
+        homeGuid = ""; vodGuid = ""; searchGuid = ""
+        favoritesGuid = ""; detailGuid = ""; detailFocusId = ""
+    }
 }
 
 /** 海报请求：按卡宽解码（宽*2 高*3），round 区分重试轮次缓存键。 */
@@ -723,7 +693,7 @@ fun Poster(
     Box(
         modifier = modifier
             .aspectRatio(2f / 3f)
-            .glass(16.dp),
+            .glass(16.dp, subtleBorder = true),
         contentAlignment = Alignment.Center,
     ) {
         val context = LocalContext.current
@@ -897,10 +867,23 @@ fun MediaCard(
                     else -> false
                 }
             }
-            .scale(if (focused) 1.05f else 1f)
-            .glass(16.dp)
+            .scale(
+                if (focused) {
+                    app.fnstream.mobile.core.PosterWallLayout.FOCUS_SCALE
+                } else {
+                    1f
+                }
+            )
+            .glass(16.dp, subtleBorder = true)
             .border(
-                if (focused) 4.dp else 0.dp,
+                // 1.0.19 海报焦点白圈 4dp->2dp（与导航分类一致），
+                // 放大 1.03+标题高亮底保留，焦点仍清楚可达
+                if (focused) {
+                    app.fnstream.mobile.core.PosterWallLayout
+                        .FOCUS_BORDER_DP.dp
+                } else {
+                    0.dp
+                },
                 if (focused) p.focusBorder else Color.Transparent,
                 RoundedCornerShape(16.dp),
             )

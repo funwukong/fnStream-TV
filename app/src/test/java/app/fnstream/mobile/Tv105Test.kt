@@ -18,10 +18,10 @@ class Tv105Test {
 
     @Test
     fun liveBufferStartsFastest() {
+        // 1.0.25 起播门槛 1 秒缩短切引擎黑屏间隙
         val live = PerfPolicy.bufferTier(live = true)
-        val vod = PerfPolicy.bufferTier(live = false)
-        assertTrue(live.startMs < vod.startMs)
-        assertTrue(live.rebufferMs < vod.rebufferMs)
+        assertEquals(1_000, live.startMs)
+        assertEquals(30_000, live.minMs)
     }
 
     @Test

@@ -95,8 +95,8 @@ class Tv104Test {
                 scheduledGeneration = 2, currentGeneration = 2,
             ),
         )
-        // 暂停时不隐藏
-        assertFalse(
+        // 1.0.17：暂停/缓冲时也到期隐藏，菜单不粘住盖画面
+        assertTrue(
             LiveOverlayPolicy.shouldAutoHideControls(
                 controlsVisible = true, channelMenuOpen = false,
                 epgOpen = false, trackOpen = false, isPlaying = false,

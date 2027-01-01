@@ -515,3 +515,149 @@ fun SubscriptionScanDialog(
         }
     }
 }
+
+/**
+ * 连接飞牛单入口扫码卡（1.0.25 一次扫码）：手机页 NAS 地址 +
+ * 配对码（令牌）两框一起填，推送后 onPair 回调电视直接
+ * 配对登录，不再电视二次确认填入；证书信任弹窗遥控 OK。
+ */
+@Composable
+fun ConnectScanDialog(
+    onPair: (String, String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    var url by remember { mutableStateOf("") }
+    var error by remember { mutableStateOf("") }
+    var expired by remember { mutableStateOf(false) }
+    var remainingSec by remember {
+        mutableStateOf((QrFill.TTL_MS / 1000).toInt())
+    }
+    val mainHandler = remember { Handler(Looper.getMainLooper()) }
+    val server = remember {
+        QrFillServer(
+            label = "连接飞牛",
+            onValue = {},
+            onExpired = { mainHandler.post { expired = true } },
+            connectMode = true,
+            onPair = { address, code ->
+                mainHandler.post { onPair(address, code) }
+            },
+        )
+    }
+    DisposableEffect(server) {
+        val started = server.start()
+        if (started == null) {
+            error = "未检测到局域网 IP：请确认电视与手机在同一局域网。"
+        } else {
+            url = started
+        }
+        onDispose { server.stop() }
+    }
+    LaunchedEffect(url, expired) {
+        if (url.isEmpty() || expired) return@LaunchedEffect
+        while (true) {
+            val remain = server.session
+                .remainingMs(System.currentTimeMillis())
+            remainingSec = (remain / 1000).toInt()
+            if (remain <= 0) {
+                expired = true
+                break
+            }
+            delay(1000)
+        }
+    }
+    val cancelFocus = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { cancelFocus.requestFocus() } }
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false),
+    ) {
+        Row(
+            Modifier
+                .fillMaxWidth(0.72f)
+                .clip(RoundedCornerShape(24.dp))
+                .background(Color(0xF21C1C22))
+                .border(1.dp, GlassBorder, RoundedCornerShape(24.dp))
+                .padding(28.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Box(
+                Modifier
+                    .size(280.dp)
+                    .clip(RoundedCornerShape(16.dp))
+                    .background(Color.White)
+                    .padding(14.dp),
+                contentAlignment = Alignment.Center,
+            ) {
+                when {
+                    error.isNotEmpty() -> Text(
+                        "无局域网", color = Color(0xFF333333),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    expired -> Text(
+                        "已过期", color = Color(0xFF333333),
+                        style = MaterialTheme.typography.titleMedium,
+                    )
+                    url.isNotEmpty() -> {
+                        val bitmap = remember(url) { qrBitmap(url) }
+                        if (bitmap != null) {
+                            Image(
+                                bitmap = bitmap.asImageBitmap(),
+                                contentDescription = "扫码连接飞牛二维码",
+                                modifier = Modifier.size(252.dp),
+                            )
+                        } else {
+                            Text("二维码生成失败", color = Color(0xFF333333))
+                        }
+                    }
+                    else -> Text("启动中…", color = Color(0xFF333333))
+                }
+            }
+            Spacer(Modifier.width(28.dp))
+            Column(
+                Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                Text(
+                    "扫码连接飞牛",
+                    color = TextMain,
+                    style = MaterialTheme.typography.headlineSmall,
+                )
+                Text(
+                    "扫码后在手机上一次填 NAS 地址和配对码（令牌），" +
+                        "点发送电视直接配对登录，不用扫第二次；" +
+                        "弹出证书信任时按遥控 OK 信任。",
+                    color = TextMain,
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                when {
+                    error.isNotEmpty() -> Text(error, color = Accent)
+                    expired -> Text(
+                        "二维码已过期（5 分钟），取消后重新打开生成。",
+                        color = Accent,
+                    )
+                    url.isNotEmpty() -> {
+                        Text(
+                            url, color = TextSub,
+                            style = MaterialTheme.typography.bodyMedium,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            "一次有效，剩余 ${remainingSec / 60}:" +
+                                "%02d".format(remainingSec % 60),
+                            color = TextSub,
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    }
+                    else -> Text("正在启动局域网填写服务…", color = TextSub)
+                }
+                Spacer(Modifier.height(6.dp))
+                TvButton(
+                    "取消", onClick = onDismiss,
+                    focusRequester = cancelFocus,
+                )
+            }
+        }
+    }
+}

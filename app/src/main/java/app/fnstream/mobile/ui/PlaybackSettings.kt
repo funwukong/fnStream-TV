@@ -84,9 +84,34 @@ object PlaybackPrefs {
     fun saveOsdDiag(context: Context, on: Boolean) =
         prefs(context).edit().putBoolean("live_osd_diag", on).apply()
 
-    /** 隧道模式（1.0.12）：默认开，黑屏自动关并拉黑本机。 */
+    /** 画质锁档（1.0.16）：自动最高码率/锁4K/1080/720。 */
+    fun qualityLock(context: Context) =
+        app.fnstream.mobile.core.HiFi.QualityLock.parse(
+            prefs(context).getString("quality_lock", null))
+
+    fun saveQualityLock(
+        context: Context,
+        lock: app.fnstream.mobile.core.HiFi.QualityLock,
+    ) = prefs(context).edit().putString("quality_lock", lock.name).apply()
+
+    /** 音频路径（1.0.16）：自动直通探测/强制混音。 */
+    fun audioPref(context: Context) =
+        app.fnstream.mobile.core.HiFi.AudioPref.parse(
+            prefs(context).getString("audio_pref", null))
+
+    fun saveAudioPref(
+        context: Context,
+        pref: app.fnstream.mobile.core.HiFi.AudioPref,
+    ) = prefs(context).edit().putString("audio_pref", pref.name).apply()
+
+    /**
+     * 隧道模式：1.0.25 默认关（硬件 MediaCodec 直出
+     * Surface 为默认路径，隧道在部分电视黑屏还要等拉黑；
+     * 参考 FongMi 硬件直出）。旧偏好显式开过的不丢，
+     * 高级设置里仍可改；黑屏自动关并拉黑口径不变。
+     */
     fun tunnel(context: Context): Boolean =
-        prefs(context).getBoolean("tunnel_mode", true)
+        prefs(context).getBoolean("tunnel_mode", false)
 
     fun saveTunnel(context: Context, on: Boolean) =
         prefs(context).edit().putBoolean("tunnel_mode", on).apply()
@@ -132,6 +157,16 @@ object PlaybackPrefs {
     ) = prefs(context).edit()
         .putString("decode_path_records", DecodePolicy.encodeRecords(records))
         .apply()
+
+    /** 直播缓冲档（1.0.21）：稳定默认/均衡/低延迟。 */
+    fun liveBufferMode(context: Context) =
+        app.fnstream.mobile.core.LiveBufferPolicy.Mode.parse(
+            prefs(context).getString("live_buffer_mode", null))
+
+    fun saveLiveBufferMode(
+        context: Context,
+        mode: app.fnstream.mobile.core.LiveBufferPolicy.Mode,
+    ) = prefs(context).edit().putString("live_buffer_mode", mode.name).apply()
 
     /** 上一轮直播重缓冲次数，EXO 缓冲自动档用。 */
     fun lastRebufferCount(context: Context): Int =
@@ -274,9 +309,14 @@ private fun SettingRow(
 }
 
 /**
- * 播放设置卡（照参考图逐行）：播放引擎 MPV / mpv.conf / gpu-next 关 /
- * vulkan 关 / 渲染方式 Surface / 缩放比例 原始 / 长按倍速 3 倍 /
- * 后台播放 开 / 预载设置 / User-Agent。
+ * 播放设置卡（1.0.25 精简，池田要求解码设置太多该去掉去掉）：
+ * 主区只留必要项——播放引擎 / 解码方式（自动/硬件
+ * MediaCodec/FFmpeg 软解，参考 FongMi）/ 指定解码器 /
+ * 缩放 / 长按倍速 / 后台 / 预载 / User-Agent / HLS 广告
+ * 拦截；隧道/缓冲档/gpu-next/vulkan/MPV 后端/画质锁/
+ * 音频直通/IJK 预设/软解降负载/OSD 诊断/帧率/mpv.conf
+ * 等折叠进「高级设置」默认收起。所有旧偏好键不变，
+ * 迁移不丢（显式改过的值在高级设置里原样保留）。
  */
 @Composable
 fun PlaybackSettingsCard() {
@@ -310,6 +350,15 @@ fun PlaybackSettingsCard() {
     }
     var osdDiag by remember {
         mutableStateOf(PlaybackPrefs.osdDiag(context))
+    }
+    var liveBufferMode by remember {
+        mutableStateOf(PlaybackPrefs.liveBufferMode(context))
+    }
+    var qualityLock by remember {
+        mutableStateOf(PlaybackPrefs.qualityLock(context))
+    }
+    var audioPref by remember {
+        mutableStateOf(PlaybackPrefs.audioPref(context))
     }
     var tunnel by remember {
         mutableStateOf(PlaybackPrefs.tunnel(context))
@@ -349,6 +398,11 @@ fun PlaybackSettingsCard() {
     var mpvConfText by remember {
         mutableStateOf(PlaybackPrefs.mpvConf(context))
     }
+    var specifiedDecoder by remember {
+        mutableStateOf(DecodePrefs.specifiedDecoder(context))
+    }
+    val decoderNames = remember { DecodePrefs.videoDecoderNames() }
+    var showAdvanced by remember { mutableStateOf(false) }
     var uaText by remember {
         mutableStateOf(PlaybackPrefs.userAgent(context))
     }
@@ -369,16 +423,18 @@ fun PlaybackSettingsCard() {
             engine = engine.next()
             EnginePrefs.save(context, engine)
         }
-        SettingRow("mpv.conf", if (mpvConfText.isBlank()) "" else "已自定义") {
-            showMpvConf = true
+        SettingRow("解码方式", decodeMode.label) {
+            decodeMode = decodeMode.next()
+            DecodePrefs.save(context, decodeMode)
         }
-        SettingRow("gpu-next", if (gpuNext) "开" else "关") {
-            gpuNext = !gpuNext
-            PlaybackPrefs.saveGpuNext(context, gpuNext)
-        }
-        SettingRow("vulkan", if (vulkan) "开" else "关") {
-            vulkan = !vulkan
-            PlaybackPrefs.saveVulkan(context, vulkan)
+        SettingRow(
+            "指定解码器",
+            specifiedDecoder.ifEmpty { "自动（不指定）" },
+        ) {
+            val options = listOf("") + decoderNames
+            val pos = options.indexOf(specifiedDecoder)
+            specifiedDecoder = options[(pos + 1) % options.size]
+            DecodePrefs.saveSpecifiedDecoder(context, specifiedDecoder)
         }
         SettingRow("缩放比例", PlaybackPrefs.scaleLabel(scaleMode)) {
             scaleMode = (scaleMode + 1) % 3
@@ -400,36 +456,11 @@ fun PlaybackSettingsCard() {
             background = !background
             PlaybackPrefs.saveBackgroundPlay(context, background)
         }
-        SettingRow("直播OSD诊断", if (osdDiag) "开" else "关") {
-            osdDiag = !osdDiag
-            PlaybackPrefs.saveOsdDiag(context, osdDiag)
-        }
-        SettingRow("隧道模式", if (tunnel) "开" else "关") {
-            tunnel = !tunnel
-            PlaybackPrefs.saveTunnel(context, tunnel)
-            if (tunnel) PlaybackPrefs.saveTunnelBlacklisted(context, false)
-        }
-        SettingRow("帧率无缝匹配", if (frameRate) "开" else "关") {
-            frameRate = !frameRate
-            PlaybackPrefs.saveFrameRateSeamless(context, frameRate)
-        }
-        SettingRow("IJK直播预设", ijkPreset.label) {
-            ijkPreset = ijkPreset.next()
-            PlaybackPrefs.saveIjkPreset(context, ijkPreset)
-        }
-        SettingRow("软解降负载", softLoad.label) {
-            softLoad = softLoad.next()
-            PlaybackPrefs.saveSoftLoad(context, softLoad)
-        }
         SettingRow(
             "预载设置",
             if (preload) "开 · 提前 ${preloadSec} 秒" else "关",
         ) { showPreload = true }
         SettingRow("User-Agent", uaText) { showUa = true }
-        SettingRow("解码模式", decodeMode.label) {
-            decodeMode = decodeMode.next()
-            DecodePrefs.save(context, decodeMode)
-        }
         SettingRow(
             "HLS广告拦截",
             (if (hlsAdBlock) "开" else "关") + " · " +
@@ -438,26 +469,78 @@ fun PlaybackSettingsCard() {
             hlsAdBlock = !hlsAdBlock
             PlaybackPrefs.saveHlsAdBlock(context, hlsAdBlock)
         }
-        SettingRow("MPV后端档位", mpvTier.label) {
-            mpvTier = mpvTier.next()
-            PlaybackPrefs.saveMpvBackendTier(context, mpvTier)
-        }
         SettingRow(
-            "MPV版本",
-            app.fnstream.mobile.core.MpvBackendPolicy
-                .versionSummary("", ""),
-        ) {}
-        SettingRow("杜比视界路径", DolbyVisionProbe.summary(context)) {}
-        Text(
-            "三引擎 EXO/IJK/MPV 直播点播共用；gpu-next/vulkan/mpv.conf " +
-                "只对 MPV 生效；长按 OK 倍速播放、松开恢复。" +
-                "HLS 广告拦截只对 EXO 生效（加密清单不拦，误杀熔断放行），" +
-                "MPV/IJK 内部拉清单拦不了。MPV native 本包未升级" +
-                "（离线仓只有 libmpv-android 1.0.0），后端档位改后重进播放生效。",
-            color = TextSub,
-            style = MaterialTheme
-                .typography.bodySmall,
-        )
+            "高级设置",
+            if (showAdvanced) "收起" else "展开",
+        ) { showAdvanced = !showAdvanced }
+        if (showAdvanced) {
+            SettingRow("mpv.conf", if (mpvConfText.isBlank()) "" else "已自定义") {
+                showMpvConf = true
+            }
+            SettingRow("gpu-next", if (gpuNext) "开" else "关") {
+                gpuNext = !gpuNext
+                PlaybackPrefs.saveGpuNext(context, gpuNext)
+            }
+            SettingRow("vulkan", if (vulkan) "开" else "关") {
+                vulkan = !vulkan
+                PlaybackPrefs.saveVulkan(context, vulkan)
+            }
+            SettingRow("MPV后端档位", mpvTier.label) {
+                mpvTier = mpvTier.next()
+                PlaybackPrefs.saveMpvBackendTier(context, mpvTier)
+            }
+            SettingRow("画质锁档", qualityLock.label) {
+                qualityLock = qualityLock.next()
+                PlaybackPrefs.saveQualityLock(context, qualityLock)
+            }
+            SettingRow("音频直通", audioPref.label) {
+                audioPref = audioPref.next()
+                PlaybackPrefs.saveAudioPref(context, audioPref)
+            }
+            SettingRow("高真探测", HiFiProbe.summary(context)) {}
+            SettingRow("直播缓冲档", liveBufferMode.label) {
+                liveBufferMode = liveBufferMode.next()
+                PlaybackPrefs.saveLiveBufferMode(context, liveBufferMode)
+            }
+            SettingRow("直播OSD诊断", if (osdDiag) "开" else "关") {
+                osdDiag = !osdDiag
+                PlaybackPrefs.saveOsdDiag(context, osdDiag)
+            }
+            SettingRow("隧道模式", if (tunnel) "开" else "关") {
+                tunnel = !tunnel
+                PlaybackPrefs.saveTunnel(context, tunnel)
+                if (tunnel) PlaybackPrefs.saveTunnelBlacklisted(context, false)
+            }
+            SettingRow("帧率无缝匹配", if (frameRate) "开" else "关") {
+                frameRate = !frameRate
+                PlaybackPrefs.saveFrameRateSeamless(context, frameRate)
+            }
+            SettingRow("IJK直播预设", ijkPreset.label) {
+                ijkPreset = ijkPreset.next()
+                PlaybackPrefs.saveIjkPreset(context, ijkPreset)
+            }
+            SettingRow("软解降负载", softLoad.label) {
+                softLoad = softLoad.next()
+                PlaybackPrefs.saveSoftLoad(context, softLoad)
+            }
+            SettingRow(
+                "MPV版本",
+                app.fnstream.mobile.core.MpvBackendPolicy
+                    .versionSummary("", ""),
+            ) {}
+            SettingRow("杜比视界路径", DolbyVisionProbe.summary(context)) {}
+            Text(
+                "三引擎 EXO/IJK/MPV 直播点播共用；gpu-next/vulkan/mpv.conf " +
+                    "只对 MPV 生效；长按 OK 倍速播放、松开恢复。" +
+                    "HLS 广告拦截只对 EXO 生效（加密清单不拦，误杀熔断放行），" +
+                    "MPV/IJK 内部拉清单拦不了。指定解码器只对 EXO 生效，" +
+                    "改后重进播放生效。MPV native 本包未升级" +
+                    "（离线仓只有 libmpv-android 1.0.0），后端档位改后重进播放生效。",
+                color = TextSub,
+                style = MaterialTheme
+                    .typography.bodySmall,
+            )
+        }
     }
     if (showMpvConf) {
         TvSheet(title = "mpv.conf", onDismiss = { showMpvConf = false }) {

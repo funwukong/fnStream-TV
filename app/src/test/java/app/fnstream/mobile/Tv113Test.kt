@@ -438,10 +438,10 @@ class Tv113Test {
                 CustomTheme.luminance(derived.accent)
         )
         // 旧主题偏好迁移不丢，自定义 key 可识别
-        assertEquals(TvTheme.CUSTOM, TvTheme.fromKey("custom"))
-        assertEquals(TvTheme.CINEMA, TvTheme.fromKey("pure_black_left"))
+        assertEquals(TvTheme.FONGMI, TvTheme.fromKey("custom"))
+        assertEquals(TvTheme.FONGMI, TvTheme.fromKey("pure_black_left"))
         assertEquals(
-            TvTheme.DEEP_BLUE_GRAY, TvTheme.fromKey("ice_blue"),
+            TvTheme.FONGMI, TvTheme.fromKey("ice_blue"),
         )
     }
 

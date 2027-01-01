@@ -28,6 +28,10 @@ object DecodePolicy {
             listOf("drm", "license", "widevine", "clearkey", "加密授权")
                 .any { it in s } -> ErrorStage.DRM
             listOf(
+                "parsing_container", "parsing_manifest", "malformed",
+                "container_unsupported",
+            ).any { it in s } -> ErrorStage.PARSE
+            listOf(
                 "decoder", "mediacodec", "codec", "解码", "hwdec",
                 "avcodec", "format_unsupported", "decoder_init",
                 "decoder_query", "decoding_format",
@@ -92,8 +96,18 @@ object DecodePolicy {
     )
 
     fun ijkOptions(preset: IjkPreset): IjkOptions = when (preset) {
-        IjkPreset.STABLE -> IjkOptions(1, 500, 2000, 5000, 5, false, 1)
+        // 与 EXO 稳定档同口径：起播 1s（1.0.25）/重缓冲 5s
+        IjkPreset.STABLE -> IjkOptions(1, 1000, 5000, 8000, 5, false, 1)
         IjkPreset.LOW_LATENCY -> IjkOptions(0, 100, 300, 1000, 3, true, 1)
+    }
+
+    /** 1.0.21 IJK 水位跟直播缓冲档走（低延迟预设优先）。 */
+    fun ijkOptions(
+        preset: IjkPreset, mode: LiveBufferPolicy.Mode,
+    ): IjkOptions {
+        if (preset == IjkPreset.LOW_LATENCY) return ijkOptions(preset)
+        val w = LiveBufferPolicy.ijkWater(mode)
+        return IjkOptions(1, w.firstMs, w.nextMs, w.lastMs, 5, false, 1)
     }
 
     // 7 MPV 直出条件细化：字幕/着色器/麒麟/缩放任一命中走复制
@@ -204,16 +218,20 @@ object DecodePolicy {
         }
     }
 
-    // 11 EXO 起播/重缓冲自动档：上一轮重缓冲多则抬恢复阈值
+    // 11 EXO 起播/重缓冲自动档：上一轮重缓冲多则抬恢复阈值。
+    // 1.0.19 直播源卡缓冲时间拉长：起播门槛不变（不拖首帧），
+    // 重缓冲恢复门槛 1.5s->2.5s 起步，多积一点再续播少反复卡。
     data class ExoBuffer(val startMs: Int, val rebufferMs: Int)
 
-    fun exoBuffer(live: Boolean, lastRebufferCount: Int): ExoBuffer =
-        when {
-            !live -> ExoBuffer(800, 2000)
-            lastRebufferCount >= 5 -> ExoBuffer(1200, 5000)
-            lastRebufferCount >= 2 -> ExoBuffer(800, 3000)
-            else -> ExoBuffer(500, 1500)
-        }
+    fun exoBuffer(
+        live: Boolean, lastRebufferCount: Int,
+        mode: LiveBufferPolicy.Mode = LiveBufferPolicy.Mode.STABLE,
+    ): ExoBuffer =
+        if (!live) ExoBuffer(800, 2000)
+        else ExoBuffer(
+            LiveBufferPolicy.profile(mode).startMs,
+            LiveBufferPolicy.rebufferMs(mode, lastRebufferCount),
+        )
 
     // 12 软解降负载分档
     enum class SoftLoad(val label: String) {

@@ -408,7 +408,13 @@ fun LiveScreen(
     val firstFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
 
+    // 1.0.15 修直播加载竞态：刷新/订阅变更连发时旧加载
+    // 后完成不覆盖新频道表
+    val liveLoadGen = remember {
+        app.fnstream.mobile.core.RequestGen()
+    }
     suspend fun load(forceSub: Boolean = false, forceFpk: Boolean = false) {
+        val gen = liveLoadGen.next()
         val liveSubs = subs.filter {
             it.enabled && it.kind == DirectSubKind.LIVE
         }
@@ -458,8 +464,9 @@ fun LiveScreen(
                 }
             }
         }
+        if (!liveLoadGen.isCurrent(gen)) return
         val mergeStart = System.currentTimeMillis()
-        channels = withContext(Dispatchers.Default) {
+        val mergedChannels = withContext(Dispatchers.Default) {
             when (prefs.mode) {
                 LiveSourceMode.MERGE ->
                     LiveSourceMerger.merge(fpkChannels, subChannels)
@@ -477,6 +484,8 @@ fun LiveScreen(
                 else -> sourceTab
             }
         }
+        if (!liveLoadGen.isCurrent(gen)) return
+        channels = mergedChannels
         statuses = statusList
         if (channels.isEmpty()) {
             error = "没有可用频道：检查直播订阅地址，或在 NAS 管理台" +
@@ -794,12 +803,18 @@ fun LiveChannelRow(
     }
 }
 
-/** 直播底部菜单项：焦点白框，强调项黄字（跨类/换源）。 */
+/**
+ * 直播/点播统一底部菜单项（1.0.18 点播菜单与直播统一）：
+ * 紧凑按钮、焦点白框，强调项黄字；focusId/onFocused 供
+ * 点播菜单焦点恢复（弹层关闭回原按钮）。
+ */
 @Composable
 fun LiveMenuButton(
     text: String,
     accent: Boolean = false,
     focusRequester: FocusRequester? = null,
+    focusId: String = "",
+    onFocused: (String) -> Unit = {},
     onClick: () -> Unit,
 ) {
     var focused by remember { mutableStateOf(false) }
@@ -811,7 +826,10 @@ fun LiveMenuButton(
                 if (focused) Color.White else Color.Transparent,
                 RoundedCornerShape(8.dp),
             )
-            .onFocusChanged { focused = it.isFocused }
+            .onFocusChanged {
+                focused = it.isFocused
+                if (it.isFocused && focusId.isNotEmpty()) onFocused(focusId)
+            }
             .then(
                 if (focusRequester != null) {
                     Modifier.focusRequester(focusRequester)
@@ -820,13 +838,13 @@ fun LiveMenuButton(
                 }
             )
             .clickable { onClick() }
-            .padding(horizontal = 14.dp, vertical = 9.dp),
+            .padding(horizontal = 10.dp, vertical = 6.dp),
         contentAlignment = Alignment.Center,
     ) {
         Text(
             text,
             color = if (accent) Accent else Color.White,
-            style = MaterialTheme.typography.bodyLarge,
+            style = MaterialTheme.typography.bodyMedium,
             maxLines = 1,
         )
     }
@@ -948,21 +966,22 @@ fun LivePlayerScreen(
     val context = LocalContext.current
     var index by remember {
         mutableIntStateOf(
-            if (LivePlayerMemory.lastIndex in channels.indices &&
-                LivePlayerMemory.lastChannelKey ==
-                channels.getOrNull(LivePlayerMemory.lastIndex)
-                    ?.let { it.name + "\n" + it.url }
-            ) {
-                LivePlayerMemory.lastIndex
-            } else {
-                startIndex.coerceIn(0, channels.lastIndex)
-            }
+            // 1.0.15 修「选台被记忆覆盖」：显式 startIndex 优先，
+            // 记忆只在无指定时兜底（首页直达已算好上回下标传入）
+            app.fnstream.mobile.core.LiveStartPolicy.resolve(
+                startIndex = startIndex,
+                channelCount = channels.size,
+                memoryIndex = LivePlayerMemory.lastIndex,
+                memoryMatches = LivePlayerMemory.lastChannelKey ==
+                    channels.getOrNull(LivePlayerMemory.lastIndex)
+                        ?.let { it.name + "\n" + it.url },
+            ).coerceAtLeast(0)
         )
     }
     var error by remember { mutableStateOf("") }
     var buffering by remember { mutableStateOf(true) }
     var isPlaying by remember { mutableStateOf(false) }
-    // 1.0.4：进直播默认无菜单无地址列表，菜单键/OK 调用才出
+    // 1.0.4/1.0.17：进直播默认无菜单，底部菜单只有菜单键调出，OK 调地址列表
     var controlsVisible by remember { mutableStateOf(false) }
     var controlsFocused by remember { mutableStateOf(false) }
     var controlsInteraction by remember { mutableIntStateOf(0) }
@@ -1080,6 +1099,34 @@ fun LivePlayerScreen(
         )
     }
     var rebufferCount by remember { mutableIntStateOf(0) }
+    // 1.0.21 直播缓冲三批状态（1.0.22 基线）
+    var bufferMode by remember {
+        mutableStateOf(PlaybackPrefs.liveBufferMode(context))
+    }
+    val bufferProfile = app.fnstream.mobile.core.LiveBufferPolicy
+        .profile(bufferMode)
+    var bufferedAheadSec by remember { mutableStateOf(-1.0) }
+    var waterGrowing by remember { mutableStateOf(false) }
+    var lastWaterSec by remember { mutableStateOf(-1.0) }
+    var lastWaterAt by remember { mutableStateOf(0L) }
+    var downloadKbps by remember { mutableIntStateOf(0) }
+    // 切解码/切引擎保留水位诊断快照（手动换台才清）
+    var preservedWaterSec by remember { mutableStateOf(-1.0) }
+    var preservedDownloadKbps by remember { mutableIntStateOf(0) }
+    var waterPreservedAt by remember { mutableStateOf(0L) }
+    fun preserveWaterDiag() {
+        if (bufferedAheadSec > 0) {
+            preservedWaterSec = bufferedAheadSec
+        }
+        if (downloadKbps > 0) preservedDownloadKbps = downloadKbps
+        waterPreservedAt = System.currentTimeMillis()
+    }
+    var verdictReason by remember { mutableStateOf("") }
+    var sameLineReconnects by remember { mutableIntStateOf(0) }
+    var manifestReloads by remember { mutableIntStateOf(0) }
+    var abrCapHeight by remember { mutableIntStateOf(0) }
+    var rebuffersSinceDowngrade by remember { mutableIntStateOf(0) }
+    var lastRebufferAt by remember { mutableStateOf(0L) }
     var lagSeekAttempts by remember { mutableIntStateOf(0) }
     var lagRebuildAttempts by remember { mutableIntStateOf(0) }
     var lagLastActionAt by remember { mutableStateOf(0L) }
@@ -1098,13 +1145,14 @@ fun LivePlayerScreen(
         )
     }
     fun recordDecodeFailure(reason: String) {
-        // 只记解码/输出类与无首帧黑屏；网络/缓冲/流结束不污染
-        // 解码路径学习，实际硬/软未知时不记（防误排除硬解）
-        val stage = DecodePolicy.classify(reason)
-        val decodeRelated = stage == DecodePolicy.ErrorStage.DECODE ||
-            stage == DecodePolicy.ErrorStage.OUTPUT ||
-            reason.contains("无首帧") || reason.contains("停滞") ||
-            reason.contains("黑屏")
+        // 只记解码真错误（1.0.19 网络阶段无首帧/缓冲/停滞是源卡，
+        // 不污染解码路径学习）；实际硬/软未知时不记防误排除硬解
+        val decodeRelated = app.fnstream.mobile.core.LiveStallPolicy
+            .failureKind(
+                reason, actualHard() == false,
+                hasEnoughData = hasFirstFrame || bufferedAheadSec >= 1.0,
+            ) ==
+            app.fnstream.mobile.core.LiveStallPolicy.FailureKind.DECODE
         if (!decodeRelated || actualHard() == null) return
         PlaybackPrefs.saveDecodePathRecords(
             context,
@@ -1128,6 +1176,7 @@ fun LivePlayerScreen(
         }
         flipUsed = true
         decodeDegraded = true
+        preserveWaterDiag()
         decodeMode = DecodePolicy.toggleHardSoft(decodeMode)
         reconnectHint = "[${stage.label}阶段] 解码失败，硬软翻转重试" +
             "（${decodeMode.label}）…"
@@ -1158,7 +1207,7 @@ fun LivePlayerScreen(
     var autoAdvanceAttempt by remember { mutableIntStateOf(0) }
     val channel = channels.getOrNull(index)
     // 当前线路逐线头（1.0.13 EXTHTTP/VLCOPT/KODIPROP/管道参数，
-    // 含 Origin/自定义头）：拦截器现读，切线即生效
+    // 含 Origin/自定义头）：共享引用拦截器现读，切线即生效
     val lineHeaders = remember {
         java.util.concurrent.atomic.AtomicReference<Map<String, String>>(
             emptyMap(),
@@ -1175,12 +1224,14 @@ fun LivePlayerScreen(
         app.fnstream.mobile.core.DvSessionFallback()
     }
     var dvPathText by remember { mutableStateOf("") }
-    val player = remember(decodeMode, tunnelOn) {
+    // 1.0.25 以 1.0.22 为基线：播放器按解码/隧道/缓冲档
+    // 重建（1.0.24 不重建/分片缓存/预载/重试策略整套撤掉，
+    // 只留证实无害的修复，逐项可回退，见修改清单）。
+    // 指定解码器在建播放器时现读偏好，改后重进直播生效。
+    val player = remember(decodeMode, tunnelOn, bufferMode) {
         val http = OkHttpClient.Builder()
-            // 1.0.9 加密/4K 分片与密钥请求限时，超时抛错走切引擎/切线，
-            // 不无限等分片冻结画面（参考 easytv/mytv 限时思路自研）
             .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(10, TimeUnit.SECONDS)
             .addInterceptor { chain ->
                 val builder = chain.request().newBuilder()
@@ -1189,27 +1240,47 @@ fun LivePlayerScreen(
                 }
                 chain.proceed(builder.build())
             }
-            // HLS 广告拦截（EXO）：开关现读，加密清单不拦
             .addInterceptor(
                 HlsAdInterceptor { PlaybackPrefs.hlsAdBlock(context) }
             )
             .build()
         val dataSourceFactory =
-            androidx.media3.datasource.okhttp.OkHttpDataSource.Factory(http)
+            androidx.media3.datasource.okhttp.OkHttpDataSource
+                .Factory(http)
                 .setUserAgent(PlaybackPrefs.userAgent(context))
-        ExoPlayer.Builder(context, decodeRenderersFactory(context, decodeMode))
-            .applyTv4kDefaults(live = true, lastRebufferCount = PlaybackPrefs.lastRebufferCount(context))
+        ExoPlayer.Builder(
+            context, decodeRenderersFactory(context, decodeMode),
+        )
+            .applyTv4kDefaults(
+                live = true,
+                lastRebufferCount =
+                    PlaybackPrefs.lastRebufferCount(context),
+                bufferMode = bufferMode,
+            )
             .setTrackSelector(tunnelingTrackSelector(context, tunnelOn))
             .setMediaSourceFactory(
-                androidx.media3.exoplayer.source.DefaultMediaSourceFactory(
-                    dataSourceFactory,
-                ).setDrmSessionManagerProvider(
-                    DrmExo.sessionManagerProvider(
-                        { lineDrm.get() }, dataSourceFactory,
-                    )
-                ),
+                androidx.media3.exoplayer.source
+                    .DefaultMediaSourceFactory(dataSourceFactory)
+                    .setDrmSessionManagerProvider(
+                        DrmExo.sessionManagerProvider(
+                            { lineDrm.get() }, dataSourceFactory,
+                        )
+                    ),
             )
             .build().apply { applyDecodeCap(context, decodeMode) }
+    }
+    // 清理 1.0.24 分片缓存残留（基线无此缓存，旧目录占空间
+    // 且含过期清单/旧流字节；后台删，不挡起播）
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            runCatching {
+                java.io.File(context.cacheDir, "live-segments")
+                    .deleteRecursively()
+                java.io.File(
+                    context.cacheDir, "live-segments-v125-cleaned",
+                ).delete()
+            }
+        }
     }
     val playFocus = remember { FocusRequester() }
     val rootFocus = remember { FocusRequester() }
@@ -1225,6 +1296,10 @@ fun LivePlayerScreen(
     }
     var lastSwitchAt by remember { mutableStateOf(0L) }
     fun playAt(i: Int, isReconnect: Boolean = false, showBanner: Boolean = true) {
+        // 1.0.17：直播播放/切台/切线/重连不自动弹出底部菜单，
+        // 只有菜单键才调出（进度条在菜单上方随菜单同显隐）
+        controlsVisible =
+            app.fnstream.mobile.core.LiveOverlayPolicy.controlsAfterPlayAt()
         if (channels.isEmpty()) return
         if (!isReconnect) {
             // 1.0.6 修手动切线后被旧重连定时器拽回/连按叠重建
@@ -1240,6 +1315,11 @@ fun LivePlayerScreen(
             reconnectHint = ""
             consecutiveFailures = 0
             autoAdvanceAttempt = 0
+            sameLineReconnects = 0
+            manifestReloads = 0
+            abrCapHeight = 0
+            rebuffersSinceDowngrade = 0
+            verdictReason = ""
             flipUsed = false
             decodeDegraded = false
             lagSeekAttempts = 0
@@ -1309,23 +1389,58 @@ fun LivePlayerScreen(
         lastProgressAt = ttffStartedAt
         lastPositionSec = -1.0
         bufferingSince = ttffStartedAt
+        // 切解码/切引擎/同台重连保留水位与下载诊断不归零，
+        // 切回按保留水位判定；手动换台/切线才清零
+        if (app.fnstream.mobile.core.LiveBufferPolicy
+                .shouldClearWater(isReconnect)
+        ) {
+            bufferedAheadSec = -1.0
+            waterGrowing = false
+            lastWaterSec = -1.0
+            downloadKbps = 0
+            preservedWaterSec = -1.0
+            preservedDownloadKbps = 0
+            waterPreservedAt = 0L
+            nativeController.bufferedAheadSec = -1.0
+        } else {
+            preserveWaterDiag()
+            lastWaterSec = -1.0
+            lastWaterAt = ttffStartedAt
+        }
         triedLines = triedLines + index
         if (playEngine == PlayEngine.EXO) {
             val builder = ExoMediaItem.Builder().setUri(ch.url)
-            // 逐线 format 声明优先于地址嗅探
-            when (ch.format) {
-                "hls" -> builder.setMimeType(MimeTypes.APPLICATION_M3U8)
-                "dash" -> builder.setMimeType(MimeTypes.APPLICATION_MPD)
-                "ism" -> builder.setMimeType(MimeTypes.APPLICATION_SS)
-                else -> if (ch.url.contains(".m3u8", true)) {
-                    builder.setMimeType(MimeTypes.APPLICATION_M3U8)
-                } else if (ch.url.contains(".mpd", true)) {
-                    builder.setMimeType(MimeTypes.APPLICATION_MPD)
+            // 基线口径（1.0.13 起）：format 声明优先于地址嗅探
+            // 定 EXO mime（hls/dash/ism）；TS/渐进直链不给 mime
+            // 走嗅探，不强制 mp2t（防容器不支持反复黑屏）
+            val mime = when (ch.format.lowercase()) {
+                "hls", "m3u8" -> "application/x-mpegURL"
+                "dash", "mpd" -> "application/dash+xml"
+                "ism" -> "application/vnd.ms-sstr+xml"
+                else -> {
+                    val path = ch.url.substringBefore('?')
+                        .substringBefore('#').lowercase()
+                    when {
+                        path.endsWith(".m3u8") ->
+                            "application/x-mpegURL"
+                        path.endsWith(".mpd") ->
+                            "application/dash+xml"
+                        else -> null
+                    }
                 }
             }
+            mime?.let { builder.setMimeType(it) }
             DrmExo.drmConfiguration(ch)?.let {
                 builder.setDrmConfiguration(it)
             }
+            // 7 HLS 直播边缘：目标偏移约 3 分片 + 倍速追赶
+            builder.setLiveConfiguration(
+                ExoMediaItem.LiveConfiguration.Builder()
+                    .setTargetOffsetMs(bufferProfile.targetOffsetMs)
+                    .setMinPlaybackSpeed(1.0f)
+                    .setMaxPlaybackSpeed(bufferProfile.maxCatchupSpeed)
+                    .build()
+            )
             player.setMediaItem(builder.build())
             player.prepare()
             player.play()
@@ -1406,8 +1521,14 @@ fun LivePlayerScreen(
             else DecodePolicy.stagedReason(reasonRaw)
         val nowMs = System.currentTimeMillis()
         // 冷却先于记账：看门狗 500ms 重复判定不能把一次失败
-        // 记成多次、把路径学习刷到排除
-        if (nowMs - lastFailureAt < 3_000) return
+        // 记成多次、把路径学习刷到排除。1.0.25 例外：容器
+        // 错误是播放器明确报错且无恢复任务在跑时不吃冷却
+        // （旧版重连 2 秒后再错被 3 秒冷却吞掉，黑屏等看门狗
+        // 20 秒才动，反复黑屏）；已有恢复任务时一律不重复排。
+        val containerError = app.fnstream.mobile.core.LiveStallPolicy
+            .isContainerError(reason)
+        if (reconnectJob?.isActive == true) return
+        if (nowMs - lastFailureAt < 3_000 && !containerError) return
         lastFailureAt = nowMs
         recordDecodeFailure(reason)
         // OK 地址列表优先于自动切换：列表打开期间失败只登记延后，
@@ -1424,8 +1545,15 @@ fun LivePlayerScreen(
             app.fnstream.mobile.core.Perf
                 .recordTtffFailure("直播", playEngine.label)
         }
-        // 1.0.9 恢复顺序（参考 webhtv/easytv/mytv 思路）：先切引擎，
-        // 再切同台未试线路，最后才自动换台；切前停 EXO 释放解码器。
+        // 1.0.19 分阶段恢复（参考 FongMi 只借思路）：网络/源卡
+        // 不切解码引擎，先同台未试线路、再重连/慢换台；只有
+        // 解码真错误（解码器报错/格式不支持/软解黑屏）才切引擎。
+        verdictReason = reason
+        val kind = app.fnstream.mobile.core.LiveStallPolicy
+            .failureKind(
+                reason, actualHard() == false,
+                hasEnoughData = hasFirstFrame || bufferedAheadSec >= 1.0,
+            )
         val sameNameIdx = channels.indices.filter {
             channels[it].name == channels.getOrNull(index)?.name
         }
@@ -1436,9 +1564,99 @@ fun LivePlayerScreen(
                 listOf(PlayEngine.EXO, PlayEngine.IJK, PlayEngine.MPV)
             } else null,
         ) != null
-        when (app.fnstream.mobile.core.LiveStallPolicy.recovery(
-            enginesLeft, untried.size, true,
+        // 1.0.25 容器不支持快速恢复：同线重连必再错，不走
+        // 源卡同台重连；先换引擎（FFmpeg 嗅探面宽），引擎
+        // 试完切同台未试线路，都没有停本台明示。不反复黑屏。
+        if (containerError) {
+            when (app.fnstream.mobile.core.LiveStallPolicy
+                .containerRecovery(enginesLeft, untried.size)) {
+                app.fnstream.mobile.core.LiveStallPolicy.Recovery
+                    .SWITCH_ENGINE -> {
+                    if (playEngine == PlayEngine.EXO) {
+                        runCatching { player.stop() }
+                    }
+                    if (switchEngineFallback(
+                            "容器不支持，快速换引擎",
+                        )
+                    ) return
+                }
+                app.fnstream.mobile.core.LiveStallPolicy.Recovery
+                    .SWITCH_LINE -> {
+                    reconnectHint = "容器不支持，快速切换同台线路…"
+                    Diag.log("live", "容器不支持切同台线路")
+                    if (playEngine == PlayEngine.EXO) {
+                        runCatching { player.stop() }
+                    }
+                    val target = untried.first()
+                    val fromIndex = index
+                    reconnectJob = reconnectScope.launch {
+                        delay(300)
+                        if (error.isEmpty() && index == fromIndex) {
+                            triedEngines = emptySet()
+                            sameLineReconnects = 0
+                            playAt(target, isReconnect = true)
+                        }
+                    }
+                    return
+                }
+                else -> {
+                    error = "本台容器不支持，三引擎与同台线路" +
+                        "已试完。可上下换台或左右切线。"
+                    reconnectHint = ""
+                    return
+                }
+            }
+        }
+        // 8K/4K 软解停滞/黑屏且当前是软解档：直接切回硬解
+        // 同台恢复（保留水位诊断），不降档、不换台、不等
+        // 30 秒久缓冲；已是硬解档但实际软解则走切引擎
+        if (("软解停滞" in reason || "软解黑屏" in reason) &&
+            decodeMode == DecodeMode.SOFTWARE
+        ) {
+            preserveWaterDiag()
+            decodeMode = DecodeMode.HARDWARE_FIRST
+            decodeDegraded = false
+            DecodePrefs.save(context, decodeMode)
+            reconnectHint = "软解停滞，已切回硬件解码同台恢复…"
+            Diag.log("live", "软解停滞切回硬解 $reason")
+            if (playEngine != PlayEngine.EXO) {
+                ttffStartedAt = System.currentTimeMillis()
+                hasFirstFrame = false
+                buffering = true
+                bufferingSince = ttffStartedAt
+                lastProgressAt = ttffStartedAt
+                lastPositionSec = -1.0
+                nativeNonce++
+            }
+            return
+        }
+        when (app.fnstream.mobile.core.LiveStallPolicy.recoveryFor(
+            kind, enginesLeft, untried.size, true,
+            sameLineReconnectsLeft =
+                app.fnstream.mobile.core.LiveBufferPolicy
+                    .SAME_LINE_RECONNECTS - sameLineReconnects,
         )) {
+            // 3 同台原地重连（退避 2s/5s，刷新清单跳直播边缘）
+            app.fnstream.mobile.core.LiveStallPolicy.Recovery
+                .RECONNECT_SAME -> {
+                sameLineReconnects++
+                val attempt = sameLineReconnects
+                reconnectHint = "$reason，同台重连" +
+                    "（$attempt/${app.fnstream.mobile.core
+                        .LiveBufferPolicy.SAME_LINE_RECONNECTS}）…"
+                Diag.log("live", "源卡同台重连 attempt=$attempt")
+                val atIndex = index
+                reconnectJob = reconnectScope.launch {
+                    delay(
+                        app.fnstream.mobile.core.LiveBufferPolicy
+                            .reconnectDelayMs(attempt)
+                    )
+                    if (error.isEmpty() && index == atIndex) {
+                        playAt(atIndex, isReconnect = true)
+                    }
+                }
+                return
+            }
             app.fnstream.mobile.core.LiveStallPolicy.Recovery.SWITCH_ENGINE -> {
                 if (playEngine == PlayEngine.EXO) {
                     runCatching { player.stop() }
@@ -1457,22 +1675,47 @@ fun LivePlayerScreen(
                     delay(500)
                     if (error.isEmpty() && index == fromIndex) {
                         triedEngines = emptySet()
+                        sameLineReconnects = 0
                         playAt(target, isReconnect = true)
                     }
                 }
                 return
             }
+            app.fnstream.mobile.core.LiveStallPolicy.Recovery.GIVE_UP -> {
+                if (kind == app.fnstream.mobile.core.LiveStallPolicy
+                        .FailureKind.NETWORK_SOURCE
+                ) {
+                    // 3 同台全失败停在本台等按键，不跑台
+                    error = "$reason，本台线路已试完。" +
+                        "可重试、上下换台或左右切线。"
+                    reconnectHint = ""
+                    return
+                }
+            }
             else -> Unit
         }
         consecutiveFailures++
-        val cap = minOf(10, (channels.size - 1).coerceAtLeast(0))
+        // 网络/源卡最多连换 5 台、重连等 4 秒、换台等 2.5 秒，
+        // 不急着跑台；解码真错误保持原上限与快节奏
+        val networkKind = kind ==
+            app.fnstream.mobile.core.LiveStallPolicy.FailureKind
+                .NETWORK_SOURCE
+        val cap = app.fnstream.mobile.core.LiveStallPolicy
+            .autoAdvanceCap(kind, channels.size)
         when {
             consecutiveFailures <= 1 -> {
                 reconnectHint = "$reason，正在重连本台…"
-                Diag.log("live", "直播失败重连本台")
+                Diag.log("live", "直播失败重连本台 kind=$kind")
                 val atIndex = index
                 reconnectJob = reconnectScope.launch {
-                    delay(1500)
+                    delay(
+                        if (networkKind) {
+                            app.fnstream.mobile.core.LiveStallPolicy
+                                .NETWORK_RECONNECT_DELAY_MS
+                        } else {
+                            1500
+                        }
+                    )
                     if (error.isEmpty() && index == atIndex) {
                         playAt(atIndex, isReconnect = true)
                     }
@@ -1490,7 +1733,14 @@ fun LivePlayerScreen(
                 val next = index + 1
                 val fromIndex = index
                 reconnectJob = reconnectScope.launch {
-                    delay(800)
+                    delay(
+                        if (networkKind) {
+                            app.fnstream.mobile.core.LiveStallPolicy
+                                .NETWORK_ADVANCE_DELAY_MS
+                        } else {
+                            800
+                        }
+                    )
                     if (error.isEmpty() && index == fromIndex) {
                         playAt(next, isReconnect = true)
                     }
@@ -1522,6 +1772,7 @@ fun LivePlayerScreen(
             degrade -> {
                 flipUsed = true
                 decodeDegraded = true
+                preserveWaterDiag()
                 decodeMode = DecodePolicy.toggleHardSoft(decodeMode)
                 reconnectHint = "解码失败，硬软翻转重试（${decodeMode.label}）…"
                 Diag.log("live", "关列表后执行延后的硬软翻转")
@@ -1531,11 +1782,12 @@ fun LivePlayerScreen(
         }
     }
 
-    // 长时间缓冲视为失败（看门狗主判定在进度轮询，此为兜底）
+    // 长时间缓冲兜底：与缓冲档久缓冲阈值同步，水位在涨不判
+    // （主判定在进度轮询的水位看门狗，此处只兜底防漏判）
     LaunchedEffect(buffering, index) {
         if (buffering && error.isEmpty()) {
-            delay(9_000)
-            if (buffering && error.isEmpty()) {
+            delay(bufferProfile.bufferingMs)
+            if (buffering && error.isEmpty() && !waterGrowing) {
                 handleFailure("长时间缓冲")
             }
         }
@@ -1557,7 +1809,40 @@ fun LivePlayerScreen(
             override fun onPlaybackStateChanged(state: Int) {
                 if (state == Player.STATE_BUFFERING && hasFirstFrame) {
                     rebufferCount++
+                    rebuffersSinceDowngrade++
+                    lastRebufferAt = System.currentTimeMillis()
                     PlaybackPrefs.saveLastRebufferCount(context, rebufferCount)
+                    // 6 ABR 降档优先于换线：缓冲 2 次先降一档；
+                    // 11 UHD 台默认不降（电视 8K 很稳不误伤），
+                    // 仅水位持续低且下载明显低于码率才降至
+                    // 不低于 1080
+                    if (app.fnstream.mobile.core.LiveBufferPolicy
+                            .shouldDowngrade(
+                                rebuffersSinceDowngrade, currentUhd(),
+                                bufferedAheadSec, downloadKbps,
+                                (player.videoFormat?.bitrate ?: 0) / 1000,
+                            )
+                    ) {
+                        val curH = player.videoFormat?.height ?: 0
+                        val cap = app.fnstream.mobile.core
+                            .LiveBufferPolicy.downgradeCapHeight(
+                                if (abrCapHeight > 0) abrCapHeight
+                                else curH,
+                                uhd = currentUhd(),
+                            )
+                        if (cap > 0) {
+                            abrCapHeight = cap
+                            rebuffersSinceDowngrade = 0
+                            player.trackSelectionParameters =
+                                player.trackSelectionParameters
+                                    .buildUpon()
+                                    .setMaxVideoSize(3840, cap)
+                                    .build()
+                            reconnectHint =
+                                "缓冲频繁，已降档到 ${cap}p 保流畅…"
+                            Diag.log("live", "ABR 降档 cap=${cap}p")
+                        }
+                    }
                 }
                 buffering = state == Player.STATE_BUFFERING
                 // 1.0.14：READY/位置前进不等于出画（软解黑屏位置
@@ -1573,6 +1858,15 @@ fun LivePlayerScreen(
             override fun onTracksChanged(
                 tracks: androidx.media3.common.Tracks,
             ) {
+                // 6 画质锁最高只管点播，直播自适应不锁档
+                if (!app.fnstream.mobile.core.LiveBufferPolicy
+                        .liveQualityAdaptive()
+                ) {
+                    HiFiProbe.applyQualityLock(
+                        player, tracks,
+                        PlaybackPrefs.qualityLock(context),
+                    )
+                }
                 // DV 路径判定（1.0.13）：整次只选一条路径，
                 // 原生→P8.1转换（无组件跳过）→HDR10基底层选轨
                 var profile = 0
@@ -1625,6 +1919,22 @@ fun LivePlayerScreen(
                             .setPreferredVideoMimeType(MimeTypes.VIDEO_H265)
                             .build()
                     playAt(index, isReconnect = true)
+                    return
+                }
+                // 7 清单过期只重拉清单不重建播放器（最多 2 次）
+                val isHls = channels.getOrNull(index)?.let {
+                    it.format == "hls" || it.url.contains(".m3u8", true)
+                } == true
+                if (app.fnstream.mobile.core.LiveBufferPolicy
+                        .shouldReloadPlaylist(
+                            e.errorCodeName, manifestReloads, isHls,
+                        )
+                ) {
+                    manifestReloads++
+                    reconnectHint = "直播清单过期，正在重拉清单…"
+                    Diag.log("live", "HLS 清单重拉 attempt=$manifestReloads")
+                    player.prepare()
+                    player.play()
                     return
                 }
                 if (!tryFlipDecode(e.errorCodeName + " " + (e.message ?: ""))) {
@@ -1731,6 +2041,83 @@ fun LivePlayerScreen(
                 lastPositionSec = positionSec
                 lastProgressAt = nowMs
             }
+            // 1 缓冲水位实测：EXO bufferedPosition-位置，
+            // 原生引擎 controller 水位（MPV cache/IJK 时长差）
+            val ahead = if (playEngine == PlayEngine.EXO) {
+                ((player.bufferedPosition - player.currentPosition)
+                    .coerceAtLeast(0)) / 1000.0
+            } else nativeController.bufferedAheadSec
+            // 切解码/引擎后新播放器实测从 0 起：宽限期内显示
+            // 保留水位（衰减）与保留下载，不归零；实测追上接管
+            val preserveElapsed = if (waterPreservedAt > 0) {
+                (nowMs - waterPreservedAt) / 1000.0
+            } else Double.MAX_VALUE
+            if (ahead >= 0) {
+                val dt = (nowMs - lastWaterAt) / 1000.0
+                if (lastWaterSec >= 0 && dt > 0) {
+                    val delta = ahead - lastWaterSec
+                    waterGrowing = delta > 0.05
+                    val br = if (playEngine == PlayEngine.EXO) {
+                        (player.videoFormat?.bitrate ?: 0) / 1000
+                    } else 0
+                    downloadKbps = app.fnstream.mobile.core
+                        .LiveBufferPolicy.displayedDownloadKbps(
+                            app.fnstream.mobile.core.LiveBufferPolicy
+                                .estimateDownloadKbps(
+                                    br, delta, dt,
+                                    isPlaying && !buffering,
+                                ),
+                            preservedDownloadKbps, preserveElapsed,
+                        )
+                }
+                bufferedAheadSec = app.fnstream.mobile.core
+                    .LiveBufferPolicy.displayedWater(
+                        ahead, preservedWaterSec, preserveElapsed,
+                    )
+                lastWaterSec = ahead
+                lastWaterAt = nowMs
+            } else {
+                waterGrowing = false
+                bufferedAheadSec = app.fnstream.mobile.core
+                    .LiveBufferPolicy.displayedWater(
+                        ahead, preservedWaterSec, preserveElapsed,
+                    )
+            }
+            // 7 倍速追赶直播边缘（EXO，缓冲中不追）
+            if (playEngine == PlayEngine.EXO && hasFirstFrame &&
+                !buffering && player.currentLiveOffset !=
+                androidx.media3.common.C.TIME_UNSET
+            ) {
+                val lag = player.currentLiveOffset / 1000.0
+                val want = app.fnstream.mobile.core.LiveBufferPolicy
+                    .catchupSpeed(lag, bufferMode)
+                if (kotlin.math.abs(
+                        player.playbackParameters.speed - want,
+                    ) > 0.01f
+                ) {
+                    runCatching { player.setPlaybackSpeed(want) }
+                }
+            }
+            // 6 ABR 稳定 60 秒升回一档
+            if (abrCapHeight > 0 && !buffering && isPlaying &&
+                lastRebufferAt > 0 &&
+                nowMs - lastRebufferAt >=
+                app.fnstream.mobile.core.LiveBufferPolicy
+                    .ABR_RECOVER_STABLE_MS
+            ) {
+                val up = app.fnstream.mobile.core.LiveBufferPolicy
+                    .upgradeCapHeight(abrCapHeight)
+                abrCapHeight = up
+                lastRebufferAt = nowMs
+                if (playEngine == PlayEngine.EXO) {
+                    player.trackSelectionParameters =
+                        player.trackSelectionParameters.buildUpon()
+                            .setMaxVideoSize(
+                                3840, if (up > 0) up else Int.MAX_VALUE,
+                            ).build()
+                }
+                Diag.log("live", "ABR 升档 cap=${up}p")
+            }
             // 真实首帧：当前台视频尺寸出现才算出画。MPV hwdec=no
             // 黑屏时位置/音频在走但无尺寸，看门狗据此快速切走。
             val frameW = if (playEngine == PlayEngine.EXO) {
@@ -1755,6 +2142,8 @@ fun LivePlayerScreen(
                 reconnectHint = ""
                 consecutiveFailures = 0
                 autoAdvanceAttempt = 0
+                sameLineReconnects = 0
+                manifestReloads = 0
                 pendingAutoFailure = ""
                 pendingDecodeDegrade = false
                 Diag.log(
@@ -1777,17 +2166,34 @@ fun LivePlayerScreen(
                         bufferingSince, lastProgressAt,
                         pausedByUser = !isPlaying && hasFirstFrame &&
                             !buffering && controlsVisible,
-                        noFirstFrameMs = app.fnstream.mobile.core
-                            .LiveStallPolicy.noFirstFrameThreshold(
-                                currentUhd(),
-                                actualHard() == false ||
-                                    decodeMode == DecodeMode.SOFTWARE,
-                            ),
+                        noFirstFrameMs = if (
+                            actualHard() == false ||
+                            decodeMode == DecodeMode.SOFTWARE
+                        ) {
+                            app.fnstream.mobile.core.LiveStallPolicy
+                                .NO_FIRST_FRAME_SOFT_MS
+                        } else if (currentUhd()) {
+                            minOf(
+                                bufferProfile.noFirstFrameMs,
+                                app.fnstream.mobile.core.LiveStallPolicy
+                                    .NO_FIRST_FRAME_UHD_MS,
+                            )
+                        } else bufferProfile.noFirstFrameMs,
+                        bufferingMs = bufferProfile.bufferingMs,
+                        positionStallMs = bufferProfile.positionStallMs,
+                        bufferedAheadSec = bufferedAheadSec,
+                        waterGrowing = waterGrowing,
+                        softActual = actualHard() == false ||
+                            decodeMode == DecodeMode.SOFTWARE,
+                        uhd = currentUhd(),
                     )
                 if (verdict != app.fnstream.mobile.core.LiveStallPolicy
                         .Verdict.OK
                 ) {
                     Diag.log("live", "看门狗判定卡死 $verdict")
+                    val softUhd = (actualHard() == false ||
+                        decodeMode == DecodeMode.SOFTWARE) &&
+                        currentUhd()
                     handleFailure(
                         when (verdict) {
                             app.fnstream.mobile.core.LiveStallPolicy
@@ -1796,15 +2202,19 @@ fun LivePlayerScreen(
                                     "软解黑屏无首帧超时"
                                 } else "无首帧超时"
                             app.fnstream.mobile.core.LiveStallPolicy
-                                .Verdict.BUFFERING -> "长时间缓冲"
-                            else -> "画面停滞"
+                                .Verdict.BUFFERING ->
+                                if (softUhd) "软解停滞水位不涨"
+                                else "长时间缓冲"
+                            else ->
+                                if (softUhd) "软解停滞画面停住"
+                                else "画面停滞"
                         },
                     )
                 }
             }
         }
     }
-    // 播放器重建（解码降级/硬解开关）后自动重播当前频道
+    // 首进直播自动播当前频道（播放器重建时同台重播，基线口径）
     LaunchedEffect(player) {
         // 首进直播只播画面：无菜单、无地址列表、无频道浮层
         playAt(index, isReconnect = started, showBanner = started)
@@ -1835,9 +2245,9 @@ fun LivePlayerScreen(
         controlsVisible, isPlaying, showChannelMenu, showEpg,
         trackFilter, controlsInteraction,
     ) {
-        if (!controlsVisible || !isPlaying) return@LaunchedEffect
+        if (!controlsVisible) return@LaunchedEffect
         val generation = controlsInteraction
-        delay(8000)
+        delay(6000)
         if (LiveOverlayPolicy.shouldAutoHideControls(
                 controlsVisible = controlsVisible,
                 channelMenuOpen = showChannelMenu,
@@ -2075,6 +2485,8 @@ fun LivePlayerScreen(
                     onEnded = { handleFailure("直播流结束") },
                     modifier = Modifier.fillMaxSize()
                         .graphicsLayer { scaleX = if (mirror) -1f else 1f },
+                    live = true,
+                    bufferMode = bufferMode,
                 )
             }
         }
@@ -2083,7 +2495,15 @@ fun LivePlayerScreen(
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                     CircularProgressIndicator(color = Accent)
                     Spacer(Modifier.height(10.dp))
-                    Text("正在打开 ${channel?.name.orEmpty()}…", color = TextMain)
+                    // 2 等待时显缓冲秒数/水位，不黑屏装死
+                    Text(
+                        (if (hasFirstFrame) "缓冲中" else
+                            "正在打开 ${channel?.name.orEmpty()}") +
+                            if (bufferedAheadSec >= 0) {
+                                " · 水位 %.1f 秒".format(bufferedAheadSec)
+                            } else "",
+                        color = TextMain,
+                    )
                 }
             }
         }
@@ -2349,6 +2769,18 @@ fun LivePlayerScreen(
                         } else "未知",
                         color = Color.White,
                     )
+                    // 9 缓冲诊断：水位/下载/码率/重缓冲/判定
+                    Text(
+                        app.fnstream.mobile.core.LiveBufferPolicy
+                            .osdLine(
+                                bufferedAheadSec, downloadKbps,
+                                if (playEngine == PlayEngine.EXO) {
+                                    (player.videoFormat?.bitrate ?: 0) / 1000
+                                } else 0,
+                                rebufferCount, verdictReason,
+                            ) + " · 缓冲档 ${bufferMode.label}",
+                        color = Color.White,
+                    )
                 }
             }
         }
@@ -2405,6 +2837,53 @@ fun LivePlayerScreen(
                     )
                     if (dvPathText.isNotEmpty()) {
                         Text(dvPathText, color = TextMain)
+                    }
+                    if (playEngine == PlayEngine.EXO) {
+                        val vf = player.videoFormat
+                        if (vf != null) {
+                            val kind = app.fnstream.mobile.core.HiFi
+                                .hdrKind(
+                                    vf.sampleMimeType, vf.codecs,
+                                    vf.colorInfo?.colorTransfer ?: 0,
+                                    vf.colorInfo?.colorSpace ?: 0,
+                                )
+                            Text(
+                                "真实画质：" + app.fnstream.mobile.core
+                                    .HiFi.diagLine(
+                                        channel?.name, vf.width,
+                                        vf.height, vf.bitrate,
+                                        vf.frameRate, kind,
+                                        DecodeSelect.describe(decoderName),
+                                        0,
+                                    ),
+                                color = TextMain,
+                            )
+                            Text(
+                                app.fnstream.mobile.core.HiFi
+                                    .hdrOutputCheck(
+                                        kind,
+                                        HiFiProbe.displayHdrTypes(context),
+                                        vf.colorInfo?.colorSpace ?: 0,
+                                        vf.colorInfo?.colorTransfer ?: 0,
+                                    ),
+                                color = TextMain,
+                            )
+                            val af = player.audioFormat
+                            if (af != null) {
+                                Text(
+                                    app.fnstream.mobile.core.HiFi
+                                        .audioPath(
+                                            af.sampleMimeType,
+                                            af.channelCount,
+                                            HiFiProbe
+                                                .audioEncodings(context),
+                                            PlaybackPrefs
+                                                .audioPref(context),
+                                        ),
+                                    color = TextMain,
+                                )
+                            }
+                        }
                     }
                     if (channel?.drm?.isDeclared == true) {
                         Text(
@@ -2490,7 +2969,7 @@ fun LivePlayerScreen(
                 }
                 Spacer(Modifier.weight(1f))
                 // 底部黑条：进度时间 + 菜单行（参考形态）
-                // 配置/刷新/暂停/引擎/硬解/原始/音轨/视轨/
+                // 配置/刷新/引擎/硬解/原始/音轨/视轨/（直播无暂停，OK 调地址列表）
                 // 源语种/反转/跨类/换源，逐项真做。
                 Column(
                     Modifier.fillMaxWidth()
@@ -2546,32 +3025,13 @@ fun LivePlayerScreen(
                             LiveMenuButton("配置", onClick = onOpenSettings)
                         }
                         item {
-                            LiveMenuButton("刷新", onClick = {
+                            LiveMenuButton("刷新", focusRequester = playFocus, onClick = {
                                 // 播放刷新（重新拉流），非页面刷新
                                 pendingAutoFailure = ""
                                 pendingDecodeDegrade = false
                                 menuHint = "正在重新拉流…"
                                 playAt(index, isReconnect = true)
                             })
-                        }
-                        item {
-                            LiveMenuButton(
-                                if (isPlaying) "暂停" else "播放",
-                                focusRequester = playFocus,
-                                onClick = {
-                                    if (playEngine == PlayEngine.EXO) {
-                                        if (player.isPlaying) {
-                                            player.pause()
-                                        } else {
-                                            player.play()
-                                        }
-                                    } else if (isPlaying) {
-                                        nativeController.pause()
-                                    } else {
-                                        nativeController.play()
-                                    }
-                                },
-                            )
                         }
                         item {
                             LiveMenuButton(
@@ -2593,11 +3053,19 @@ fun LivePlayerScreen(
                             LiveMenuButton(
                                 DecodePolicy.hardSoftLabel(decodeMode),
                                 onClick = {
+                                    preserveWaterDiag()
                                     decodeMode =
                                         DecodePolicy.toggleHardSoft(decodeMode)
                                     decodeDegraded = false
                                     DecodePrefs.save(context, decodeMode)
                                     if (playEngine != PlayEngine.EXO) {
+                                        ttffStartedAt =
+                                            System.currentTimeMillis()
+                                        hasFirstFrame = false
+                                        buffering = true
+                                        bufferingSince = ttffStartedAt
+                                        lastProgressAt = ttffStartedAt
+                                        lastPositionSec = -1.0
                                         nativeNonce++
                                     }
                                     menuHint =
@@ -2943,7 +3411,7 @@ fun LivePlayerScreen(
  * 地址只存本机，状态回显与诊断只显示名称/条数/状态。
  */
 @Composable
-fun DirectSubsCard(store: SessionStore, session: Session? = null, api: FnApi? = null) {
+fun DirectSubsCard(store: SessionStore, session: Session? = null, api: FnApi? = null, firstFocus: FocusRequester? = null) {
     var subs by remember { mutableStateOf(store.loadDirectSubs()) }
     var kind by remember { mutableStateOf(DirectSubKind.LIVE) }
     var showScan by remember { mutableStateOf(false) }
@@ -3070,7 +3538,7 @@ fun DirectSubsCard(store: SessionStore, session: Session? = null, api: FnApi? = 
                         )
                     },
                 )
-                TvButton("刷新分类", onClick = { loadZhiboCats(force = true) })
+                TvButton("刷新分类", focusRequester = firstFocus, onClick = { loadZhiboCats(force = true) })
             }
             if (zhiboPrefs.enabled) {
                 Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {

@@ -153,6 +153,41 @@ placeholder="在此粘贴订阅地址"></textarea>
 """.trimIndent()
     }
 
+    /**
+     * 连接飞牛双框填写页（1.0.25 一次扫码）：NAS 地址 +
+     * 配对码（令牌）一起填，推送后电视直接配对登录，
+     * 不再地址扫一次、配对码再扫一次。
+     */
+    fun connectFormPage(token: String): String {
+        return """
+<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>连接飞牛到电视</title><style>
+body{font-family:sans-serif;background:#06231a;color:#f2f7fb;margin:0;padding:24px}
+h2{font-size:22px} p{color:#a9bccb;line-height:1.6}
+label{display:block;margin:18px 0 8px;font-size:17px}
+input{width:100%;box-sizing:border-box;font-size:18px;padding:14px;
+border-radius:12px;border:1px solid #3ee6a8;background:#0b3527;color:#fff}
+button{width:100%;margin-top:20px;padding:16px;font-size:20px;border:0;
+border-radius:12px;background:#0b6b3a;color:#fff}
+</style></head><body>
+<h2>连接飞牛到电视</h2>
+<p>一次填好 NAS 地址和配对码（令牌），点发送后电视直接
+配对登录；如弹出证书信任，在电视上按遥控 OK 信任。
+此页面只能用一次，5 分钟后失效；请只在自家可信局域网使用。</p>
+<form method="post" action="/fill">
+<input type="hidden" name="t" value="${htmlEscape(token)}">
+<label for="address">NAS 地址（IP 或域名）</label>
+<input id="address" name="address" type="text" autofocus
+placeholder="如 192.168.1.10">
+<label for="code">配对码（令牌，管理台「设备配对」生成的 8 位）</label>
+<input id="code" name="code" type="text" autocomplete="off"
+placeholder="8 位配对码">
+<button type="submit">发送到电视并登录</button>
+</form></body></html>
+""".trimIndent()
+    }
+
     fun donePage(): String = """
 <!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -220,6 +255,8 @@ class QrFillServer(
     private val ttlMs: Long = QrFill.TTL_MS,
     /** 订阅双框模式：手机页名称+地址两框，回调 onPair(name,url)。 */
     private val subscriptionMode: Boolean = false,
+    /** 连接双框模式：手机页地址+配对码两框，回调 onPair(address,code)。 */
+    private val connectMode: Boolean = false,
     private val onPair: (String, String) -> Unit = { _, _ -> },
 ) {
     val session = QrFillSession(
@@ -312,7 +349,9 @@ class QrFillServer(
                         } else {
                             respond(
                                 conn, 200,
-                                if (subscriptionMode) {
+                                if (connectMode) {
+                                    QrFill.connectFormPage(session.token)
+                                } else if (subscriptionMode) {
                                     QrFill.subscriptionFormPage(session.token)
                                 } else {
                                     QrFill.formPage(label, session.token)
@@ -343,6 +382,10 @@ class QrFillServer(
                             .take(200)
                         val subUrl = form["url"].orEmpty().trim()
                             .take(QrFill.MAX_VALUE_LENGTH)
+                        val connAddress = form["address"].orEmpty()
+                            .trim().take(500)
+                        val connCode = form["code"].orEmpty()
+                            .trim().take(64)
                         if (!session.tryConsume(
                                 form["t"].orEmpty(),
                                 System.currentTimeMillis(),
@@ -362,7 +405,10 @@ class QrFillServer(
                                 " 字符），服务关闭",
                         )
                         stop()
-                        if (subscriptionMode) {
+                        if (connectMode) {
+                            // 配对码不进日志，只回调电视直接登录
+                            onPair(connAddress, connCode)
+                        } else if (subscriptionMode) {
                             onPair(subName, subUrl)
                         } else {
                             onValue(value)

@@ -30,11 +30,10 @@ class ThemeHeroTest {
 
     @Test
     fun cinemaThemeContrast() {
-        // 影院深色风：深炭底、红强调、白/灰字，对比度达标
-        assertTrue("主文字对比度", contrast(TextMain, Bg) >= 7.0)
-        assertTrue("副文字对比度", contrast(TextSub, Bg) >= 4.5)
-        assertTrue("红强调偏红", Accent.red > 0.8f && Accent.green < 0.2f)
-        assertTrue("深炭底够暗", luminance(Bg) < 0.01)
+        // 1.0.17 FongMi 绿：绿底白字大字可读，绿通道占优
+        assertTrue("主文字对比度", contrast(TextMain, Bg) >= 3.0)
+        assertTrue("绿底", Bg.green > Bg.red && Bg.green > Bg.blue)
+        assertTrue("强调色偏黄", Accent.red > 0.8f && Accent.green > 0.7f)
     }
 
     private fun item(guid: String, poster: String = "") = MediaItem(

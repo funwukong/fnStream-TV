@@ -86,7 +86,7 @@ class Tv112Test {
     @Test fun ijkPresets() {
         val stable = DecodePolicy.ijkOptions(DecodePolicy.IjkPreset.STABLE)
         assertEquals(1L, stable.packetBuffering)
-        assertEquals(5000L, stable.lastMs)
+        assertEquals(8000L, stable.lastMs) // 1.0.21
         val low = DecodePolicy.ijkOptions(DecodePolicy.IjkPreset.LOW_LATENCY)
         assertEquals(0L, low.packetBuffering)
         assertEquals(1000L, low.lastMs)
@@ -160,9 +160,9 @@ class Tv112Test {
     }
 
     @Test fun exoBufferAutoTier() {
-        assertEquals(500, DecodePolicy.exoBuffer(true, 0).startMs)
-        assertEquals(3000, DecodePolicy.exoBuffer(true, 3).rebufferMs)
-        assertEquals(5000, DecodePolicy.exoBuffer(true, 9).rebufferMs)
+        assertEquals(1000, DecodePolicy.exoBuffer(true, 0).startMs) // 1.0.25
+        assertEquals(6500, DecodePolicy.exoBuffer(true, 3).rebufferMs)
+        assertEquals(8000, DecodePolicy.exoBuffer(true, 9).rebufferMs)
         assertEquals(800, DecodePolicy.exoBuffer(false, 9).startMs)
     }
 

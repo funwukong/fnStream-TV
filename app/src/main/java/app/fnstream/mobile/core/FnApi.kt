@@ -311,6 +311,7 @@ class FnApi(private val trustedFingerprint: (String) -> String?) {
         return session
     }
 
+
     /** 会话接口统一入口：设备模式改前缀 + 设备头，原生模式原路径 + 飞牛令牌。 */
     private suspend fun sessionCall(
         session: Session,
@@ -807,7 +808,7 @@ class FnApi(private val trustedFingerprint: (String) -> String?) {
                         "HTTP ${e.code} 跳往 ${ServerUrl.display(next.first, next.second)}" +
                         "（第 $hops 跳）"
                 )
-                if (!ServerUrl.sameHost(currentBase, next.first)) {
+                if (!ServerUrl.canFollowRedirect(currentBase, next.first)) {
                     throw ApiException(
                         ApiErrorKind.REDIRECT,
                         "服务器重定向到其它主机 ${ServerUrl.display(next.first, next.second)}，" +

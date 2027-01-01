@@ -10,6 +10,8 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -103,6 +105,8 @@ class NativeController {
     @Volatile var decoder: String = ""
     @Volatile var audioInfo: String = ""
     @Volatile var liveLagSec: Double = -1.0
+    /** 1.0.21 缓冲水位秒（MPV demuxer-cache/IJK 时长-位置）。 */
+    @Volatile var bufferedAheadSec: Double = -1.0
     /**
      * 原生轨道（1.0.13）：MPV track-list / IJK getTrackInfo
      * 快照，refreshTracks 现读引擎，selectTrack 按 kind+id 切换
@@ -142,9 +146,18 @@ fun NativeEngineView(
     // 短剧竖屏完整显示：竖屏视频面按原始宽高比居中，不裁切不拉伸
     forceFitPortrait: Boolean = false,
     onVideoSize: (Int, Int) -> Unit = { _, _ -> },
+    live: Boolean = false,
+    bufferMode: app.fnstream.mobile.core.LiveBufferPolicy.Mode =
+        app.fnstream.mobile.core.LiveBufferPolicy.Mode.STABLE,
 ) {
     val context = LocalContext.current
     var surface by remember { mutableStateOf<Surface?>(null) }
+    // 1.0.15 修「Surface 重建复用已释放原生播放器」：Surface
+    // 销毁时 DisposableEffect 已 release/destroy 原生实例，
+    // 旧版 remember(url...) 在新 Surface 上拿回同一已释放实例
+    // 继续 setSurface/loadfile，黑屏/崩溃。代际递增后 key()
+    // 强制重建 IjkView/MpvView 及其 remember 的原生实例。
+    var surfaceGen by remember { mutableIntStateOf(0) }
     var videoW by remember { mutableStateOf(0) }
     var videoH by remember { mutableStateOf(0) }
     val reportSize: (Int, Int) -> Unit = { w, h ->
@@ -174,6 +187,7 @@ fun NativeEngineView(
 
                     override fun surfaceDestroyed(holder: SurfaceHolder) {
                         surface = null
+                        surfaceGen++
                     }
                 })
             }
@@ -188,18 +202,20 @@ fun NativeEngineView(
     }
     val surf = surface
     if (surf == null || url.isEmpty()) return
+    key(surfaceGen) {
     when (engine) {
         PlayEngine.IJK -> IjkView(
             context, surf, url, headers, decodeMode, startSec, speed,
             controller, onBuffering, onPlaying, onError, onEnded,
-            reportSize,
+            reportSize, live, bufferMode,
         )
         PlayEngine.MPV -> MpvView(
             context, surf, url, headers, decodeMode, startSec, speed,
             controller, onBuffering, onPlaying, onError, onEnded,
-            forceFitPortrait, reportSize,
+            forceFitPortrait, reportSize, live, bufferMode,
         )
         PlayEngine.EXO -> Unit
+    }
     }
 }
 
@@ -218,14 +234,21 @@ private fun IjkView(
     onError: (String) -> Unit,
     onEnded: () -> Unit,
     onVideoSize: (Int, Int) -> Unit = { _, _ -> },
+    live: Boolean = false,
+    bufferMode: app.fnstream.mobile.core.LiveBufferPolicy.Mode =
+        app.fnstream.mobile.core.LiveBufferPolicy.Mode.STABLE,
 ) {
-    val player = remember(url, decodeMode, headers) {
+    val player = remember(url, decodeMode, headers, live, bufferMode) {
         runCatching { IjkMediaPlayer.loadLibrariesOnce(null) }
         IjkMediaPlayer().apply {
             val hard = DecodePolicy.isHard(decodeMode)
-            val ijkPreset = DecodePolicy.ijkOptions(
-                PlaybackPrefs.ijkPreset(context)
-            )
+            val ijkPreset = if (live) {
+                DecodePolicy.ijkOptions(
+                    PlaybackPrefs.ijkPreset(context), bufferMode,
+                )
+            } else {
+                DecodePolicy.ijkOptions(PlaybackPrefs.ijkPreset(context))
+            }
             val softOpts = DecodePolicy.softOptions(
                 DecodePolicy.effectiveSoftLoad(
                     PlaybackPrefs.softLoad(context), 0,
@@ -267,7 +290,7 @@ private fun IjkView(
             setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "framedrop", if (hard) ijkPreset.framedrop else softOpts.ijkFramedrop)
             setOption(IjkMediaPlayer.OPT_CATEGORY_PLAYER, "start-on-prepared", 1L)
             setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "reconnect", 1L)
-            setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "timeout", 8_000_000L)
+            setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "timeout", 15_000_000L) // 1.0.19 源卡等久点
             setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "user_agent", headers["User-Agent"] ?: "fnStream-TV/1.0.2")
             setOption(IjkMediaPlayer.OPT_CATEGORY_CODEC, "skip_loop_filter", if (hard) 48L else softOpts.ijkSkipLoopFilter)
         }
@@ -401,6 +424,7 @@ private fun IjkView(
                     (player.duration - player.currentPosition) / 1000.0
                 } else -1.0
             }.getOrDefault(-1.0)
+            controller.bufferedAheadSec = controller.liveLagSec
         }
     }
 }
@@ -421,6 +445,9 @@ private fun MpvView(
     onEnded: () -> Unit,
     forceFitPortrait: Boolean = false,
     onVideoSize: (Int, Int) -> Unit = { _, _ -> },
+    live: Boolean = false,
+    bufferMode: app.fnstream.mobile.core.LiveBufferPolicy.Mode =
+        app.fnstream.mobile.core.LiveBufferPolicy.Mode.STABLE,
 ) {
     val mpv = remember(url, decodeMode, headers) {
         MPVLib.create(context.applicationContext)?.apply {
@@ -480,10 +507,17 @@ private fun MpvView(
             setOptionString("aid", "auto")
             setOptionString("volume-max", "150")
             setOptionString("cache", "yes")
-            setOptionString("cache-secs", "30")
+            // 1.0.21 直播 cache-secs 跟缓冲档（稳定 90 秒上限）
+            setOptionString(
+                "cache-secs",
+                if (live) {
+                    app.fnstream.mobile.core.LiveBufferPolicy
+                        .mpvCache(bufferMode).cacheSecs.toString()
+                } else "30",
+            )
             setOptionString("demuxer-max-bytes", "128MiB")
             setOptionString("demuxer-max-back-bytes", "32MiB")
-            setOptionString("network-timeout", "10")
+            setOptionString("network-timeout", "15") // 1.0.19 源卡等久点
             // 1.0.9 4K/加密流防卡死：掉帧保流畅、硬解失败自动软解、
             // 缓存不足不无限暂停等分片（参考 easytv/mytv 思路自研）
             val mpvSoft = DecodePolicy.softOptions(
@@ -503,7 +537,22 @@ private fun MpvView(
                 )
             }
             setOptionString("hwdec-fallback", "yes")
-            setOptionString("cache-pause", "no")
+            // 1.0.21 直播开 cache-pause：水位够才续播，
+            // 不再无水位硬播反复卡；点播保持关不拖起播
+            if (live) {
+                val mc = app.fnstream.mobile.core.LiveBufferPolicy
+                    .mpvCache(bufferMode)
+                setOptionString("cache-pause", "yes")
+                setOptionString(
+                    "cache-pause-initial",
+                    mc.cachePauseInitialSec.toString(),
+                )
+                setOptionString(
+                    "cache-pause-wait", mc.cachePauseWaitSec.toString(),
+                )
+            } else {
+                setOptionString("cache-pause", "no")
+            }
             setOptionString("tls-verify", "yes")
             setOptionString("ytdl", "no")
             setOptionString(
@@ -548,6 +597,7 @@ private fun MpvView(
         }
     }
     DisposableEffect(mpv, surface) {
+        var fileLoaded = false
         val observer = object : MPVLib.EventObserver {
             override fun eventProperty(property: String, value: Long) {}
             override fun eventProperty(property: String, value: Double) {}
@@ -560,6 +610,7 @@ private fun MpvView(
             override fun event(eventId: Int) {
                 when (eventId) {
                     MPVLib.MpvEvent.MPV_EVENT_FILE_LOADED -> {
+                        fileLoaded = true
                         onBuffering(false)
                         onPlaying(true)
                         if (startSec > 1) {
@@ -604,7 +655,34 @@ private fun MpvView(
                                 ),
                         )
                     }
-                    MPVLib.MpvEvent.MPV_EVENT_END_FILE -> onEnded()
+                    MPVLib.MpvEvent.MPV_EVENT_END_FILE -> {
+                        // 1.0.15 修「MPV 错误被当播完跳集」：Java 层
+                        // 不暴露 END_FILE reason，用 loaded/eof-reached/
+                        // 位置贴尾三证据判定，真播完才 onEnded，
+                        // 其余走 onError 失败换线/切引擎。
+                        val decision = app.fnstream.mobile.core
+                            .MpvEndPolicy.decide(
+                                fileLoaded = fileLoaded,
+                                eofReached = runCatching {
+                                    mpv.getPropertyBoolean("eof-reached")
+                                }.getOrNull() == true,
+                                positionSec = runCatching {
+                                    mpv.getPropertyDouble("time-pos")
+                                }.getOrNull() ?: -1.0,
+                                durationSec = runCatching {
+                                    mpv.getPropertyDouble("duration")
+                                }.getOrNull() ?: -1.0,
+                            )
+                        Diag.log("mpv", "END_FILE 判定 $decision")
+                        if (decision == app.fnstream.mobile.core
+                                .MpvEndDecision.ENDED
+                        ) {
+                            onEnded()
+                        } else {
+                            onBuffering(false)
+                            onError("MPV 播放中断（流结束非正常播完）")
+                        }
+                    }
                     MPVLib.MpvEvent.MPV_EVENT_VIDEO_RECONFIG -> {
                         controller.videoWidth =
                             mpv.getPropertyInt("width") ?: 0
@@ -726,6 +804,7 @@ private fun MpvView(
                 runCatching {
                     mpv.getPropertyDouble("demuxer-cache-duration")
                 }.getOrNull() ?: -1.0
+            controller.bufferedAheadSec = controller.liveLagSec
         }
     }
 }

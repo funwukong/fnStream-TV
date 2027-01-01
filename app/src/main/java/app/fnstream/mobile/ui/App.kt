@@ -15,6 +15,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -233,6 +234,7 @@ fun FnApp(
                     },
                     onClearSaved = {
                         store.clearSession()
+                        clearAccountCaches()
                         session = null
                         loginNotice = ""
                         Diag.log("session", "用户清除已保存的失效配对")
@@ -294,7 +296,9 @@ fun FnApp(
                                 if (e.kind == ApiErrorKind.DEVICE_EXPIRED) {
                                     loginNotice = e.userMessage()
                                 } else {
-                                    store.clearSession(); session = null
+                                    store.clearSession()
+                                    clearAccountCaches()
+                                    session = null
                                 }
                                 resetTo(Screen.Login)
                             },
@@ -327,7 +331,7 @@ fun FnApp(
                 )
                 is Screen.Connect -> session?.let { s ->
                     ConnectScreen(
-                        session = s, store = store,
+                        session = s, store = store, api = api,
                         onBack = { pop() },
                         onOpenSettings = { push(Screen.Settings) },
                         onSwitch = { srv ->
@@ -389,6 +393,7 @@ fun FnApp(
                         },
                         onLogout = {
                             store.clearSession()
+                            clearAccountCaches()
                             session = null
                             Diag.log("session", "已退出登录")
                             resetTo(Screen.Login)
@@ -444,10 +449,18 @@ private fun LoginScreen(
         }
     }
 
-    fun doPair() {
-        val base = validBase()
-        if (base.isEmpty()) return
-        if (!PairCode.isValid(pairCode)) {
+    var showConnectScan by remember { mutableStateOf(false) }
+
+    /** 一次扫码推送后直接配对登录（地址+配对码同批到，不二次确认）。 */
+    fun doPairWith(addr: String, code: String) {
+        address = addr
+        pairCode = code
+        val base = ServerUrl.normalize(addr)
+        if (base.isEmpty()) {
+            error = "地址无法识别，请填 NAS 的 IP 或域名，如 192.168.1.10 或 nas.example.com"
+            return
+        }
+        if (!PairCode.isValid(code)) {
             error = "配对码应为 8 位，请核对 fnStream 管理台「设备配对」里生成的配对码"
             return
         }
@@ -455,7 +468,7 @@ private fun LoginScreen(
         error = ""
         scope.launch {
             try {
-                val s = api.pair(base, pairCode, deviceName)
+                val s = api.pair(base, code, deviceName)
                 pairCode = ""
                 onLoggedIn(s)
             } catch (e: ApiException) {
@@ -467,6 +480,8 @@ private fun LoginScreen(
             }
         }
     }
+
+    fun doPair() = doPairWith(address, pairCode)
 
     fun doLogin() {
         val base = validBase()
@@ -525,6 +540,23 @@ private fun LoginScreen(
         Spacer(Modifier.height(28.dp))
         val addressFocus = remember { FocusRequester() }
         LaunchedEffect(Unit) { runCatching { addressFocus.requestFocus() } }
+        // 一次扫码完成地址+配对码（令牌）：手机双框一起填，
+        // 推送后直接配对登录，不用地址、配对码各扫一次
+        TvButton(
+            "扫码连接飞牛 · 一次填地址+配对码",
+            onClick = { showConnectScan = true },
+            enabled = !loading,
+            modifier = Modifier.fillMaxWidth(),
+            focusRequester = addressFocus,
+        )
+        Spacer(Modifier.height(14.dp))
+        // 1.0.26 局域网自动发现：点选填地址免手打 IP，
+        // 仍填 8 位配对码走原设备配对，不自动登录。
+        NasDiscoveryCard(onPick = { nas ->
+            address = nas.ip
+            error = ""
+        })
+        Spacer(Modifier.height(14.dp))
         QrOutlinedTextField(
             value = address,
             onValueChange = { address = it },
@@ -533,7 +565,7 @@ private fun LoginScreen(
             placeholder = { Text("如 192.168.1.10，默认端口 5666") },
             singleLine = true,
             modifier = Modifier.fillMaxWidth(),
-            fieldModifier = Modifier.focusRequester(addressFocus),
+            fieldModifier = Modifier,
             keyboardOptions = KeyboardOptions(
                 keyboardType = KeyboardType.Uri,
                 autoCorrectEnabled = false,
@@ -695,6 +727,16 @@ private fun LoginScreen(
         }
     }
 
+    if (showConnectScan) {
+        ConnectScanDialog(
+            onPair = { addr, code ->
+                showConnectScan = false
+                doPairWith(addr, code)
+            },
+            onDismiss = { showConnectScan = false },
+        )
+    }
+
     if (showWebLogin) {
         WebLoginDialog(
             base = ServerUrl.normalize(address),
@@ -743,12 +785,21 @@ private fun LoginScreen(
                 )
             },
             confirmButton = {
-                TvButton("信任此证书并继续", onClick = {
-                    store.trustFingerprint(e.certHost, e.certFingerprint)
-                    certPrompt = null
-                    Diag.log("cert", "用户确认信任主机 ${e.certHost} 的证书指纹")
-                    if (pendingAction == "pair") doPair() else doLogin()
-                })
+                // 焦点落信任按钮，遥控 OK 直接信任继续登录
+                val trustFocus = remember { FocusRequester() }
+                LaunchedEffect(Unit) {
+                    runCatching { trustFocus.requestFocus() }
+                }
+                TvButton(
+                    "信任此证书并继续",
+                    focusRequester = trustFocus,
+                    onClick = {
+                        store.trustFingerprint(e.certHost, e.certFingerprint)
+                        certPrompt = null
+                        Diag.log("cert", "用户确认信任主机 ${e.certHost} 的证书指纹")
+                        if (pendingAction == "pair") doPair() else doLogin()
+                    },
+                )
             },
             dismissButton = {
                 TvButton("取消", onClick = { cancel() })
@@ -761,12 +812,14 @@ private fun LoginScreen(
 private object SearchCache {
     var query: String = ""
     var results: List<MediaItem>? = null
+    fun clear() { query = ""; results = null }
 }
 
 private object FavoritesCache {
     var tab: Int = 0
     var favorites: List<MediaItem>? = null
     var history: List<MediaItem>? = null
+    fun clear() { tab = 0; favorites = null; history = null }
 }
 
 /** 首页缓存：返回首页先显上次数据后台刷新，不闪「正在连接」。 */
@@ -776,6 +829,24 @@ private object HomeCache {
     var selectedLibraryGuid: String = ""
     var libraryItems: List<MediaItem> = emptyList()
     var libraryTotal: Int = -1
+    fun clear() {
+        libraries = null; continueItems = emptyList()
+        selectedLibraryGuid = ""; libraryItems = emptyList()
+        libraryTotal = -1
+    }
+}
+
+/**
+ * 退出/失效清内存缓存（1.0.15）：搜索/收藏/首页结果、焦点
+ * 记忆、直播频道/EPG 缓存全清，换账号不串上一账号数据。
+ */
+private fun clearAccountCaches() {
+    SearchCache.clear()
+    FavoritesCache.clear()
+    HomeCache.clear()
+    FocusMemory.clear()
+    LiveChannelCache.invalidate()
+    ZhiboCache.invalidate()
 }
 
 /**
@@ -915,7 +986,7 @@ private fun HomeScreen(
             )
             Spacer(Modifier.width(16.dp))
             Text(
-                "飞流 fnStream", color = TextMain,
+                "飞流 fnStream v1.0.26", color = TextMain,
                 style = MaterialTheme.typography.titleLarge,
             )
             Spacer(Modifier.width(18.dp))
@@ -1244,8 +1315,9 @@ private fun HomeHeroBanner(
 
 /**
  * 分类页（点播）：顶部胶囊式分类（各库卡），下方海报墙网格。
- * 0.2.1 缩放：最小列宽 130dp（原 190）、竖版 2:3、标题条叠加，
- * 1080p 一屏两行海报；焦点放大 1.05 不裁切。自动加载，无刷新按钮。
+ * 1.0.19：每行五、竖版 2:3、标题条叠加，卡宽按可用高反算
+ * 保一屏两行完整露出（第二行标题/年份评分不裁），间隔 22/20，
+ * 焦点白圈 2dp+放大 1.03。自动加载，无刷新按钮。
  */
 @Composable
 private fun VodScreen(
@@ -1363,14 +1435,16 @@ private fun VodScreen(
     PreloadPosters(libraryItems) {
         (gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: -1) + 1
     }
-    Column(Modifier.fillMaxSize().padding(horizontal = 28.dp, vertical = 10.dp)) {
+    // 1.0.19 两行海报完整露出：页面上下内边距/标题间距收紧，
+    // 给海报墙让高；卡尺寸由 PosterWallLayout 按可用高反算
+    Column(Modifier.fillMaxSize().padding(horizontal = 28.dp, vertical = 6.dp)) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
                 "点播", color = TextMain,
                 style = MaterialTheme.typography.titleLarge,
             )
         }
-        Spacer(Modifier.height(6.dp))
+        Spacer(Modifier.height(2.dp))
         val libs = libraries.orEmpty()
         when {
             libraries == null && error.isEmpty() ->
@@ -1384,7 +1458,7 @@ private fun VodScreen(
                 // 顶部胶囊式分类（各库卡），初始落点选中胶囊
                 LazyRow(
                     horizontalArrangement = Arrangement.spacedBy(14.dp),
-                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp),
                 ) {
                     items(libs, key = { it.guid }) { lib ->
                         val selected = lib.guid == selectedLibraryGuid
@@ -1405,7 +1479,7 @@ private fun VodScreen(
                         )
                     }
                 }
-                Spacer(Modifier.height(4.dp))
+                Spacer(Modifier.height(2.dp))
                 when {
                     libraryLoading && libraryItems.isEmpty() ->
                         LoadingBox("正在加载该库…")
@@ -1415,15 +1489,31 @@ private fun VodScreen(
                                 ?.let { lib -> scope.launch { loadLibrary(lib) } }
                         }
                     libraryItems.isEmpty() -> EmptyBox("这个库暂时没有条目")
-                    else -> LazyVerticalGrid(
-                        columns = GridCells.Fixed(5),
-                        state = gridState,
-                        // 内边距+大间距留焦点放大余量
-                        contentPadding = PaddingValues(
-                            horizontal = 10.dp, vertical = 8.dp,
+                    else -> BoxWithConstraints(Modifier.fillMaxSize()) {
+                        // 1.0.19 每行五不变、间隔拉开（22/20），
+                        // 卡宽按可用高反算保两行完整不裁第二行
+                        val wall = app.fnstream.mobile.core
+                            .PosterWallLayout.layout(
+                                maxWidth.value, maxHeight.value,
+                            )
+                        LazyVerticalGrid(
+                        columns = GridCells.Fixed(
+                            app.fnstream.mobile.core.PosterWallLayout.COLUMNS
                         ),
-                        horizontalArrangement = Arrangement.spacedBy(18.dp),
-                        verticalArrangement = Arrangement.spacedBy(16.dp),
+                        state = gridState,
+                        contentPadding = PaddingValues(
+                            horizontal = wall.sidePadDp.dp,
+                            vertical = app.fnstream.mobile.core
+                                .PosterWallLayout.CONTENT_PAD_V_DP.dp,
+                        ),
+                        horizontalArrangement = Arrangement.spacedBy(
+                            app.fnstream.mobile.core.PosterWallLayout
+                                .H_GAP_DP.dp
+                        ),
+                        verticalArrangement = Arrangement.spacedBy(
+                            app.fnstream.mobile.core.PosterWallLayout
+                                .V_GAP_DP.dp
+                        ),
                         modifier = Modifier.fillMaxSize(),
                     ) {
                         items(libraryItems, key = { it.guid }) { item ->
@@ -1449,6 +1539,7 @@ private fun VodScreen(
                                 ) { CircularProgressIndicator(color = Accent) }
                             }
                         }
+                        }
                     }
                 }
             }
@@ -1461,6 +1552,7 @@ private fun VodScreen(
 private fun ConnectScreen(
     session: Session,
     store: SessionStore,
+    api: FnApi,
     onBack: () -> Unit,
     onOpenSettings: () -> Unit,
     onSwitch: (Session) -> Unit,
@@ -1471,6 +1563,46 @@ private fun ConnectScreen(
     // 1.0.4 去返回按钮：遥控返回键回上一页，初始焦点落首个内容控件
     val firstFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
+    var showConnectScan by remember { mutableStateOf(false) }
+    var connectStatus by remember { mutableStateOf("") }
+    var certPrompt by remember { mutableStateOf<ApiException?>(null) }
+    var pendingPair by remember {
+        mutableStateOf<Pair<String, String>?>(null)
+    }
+    var discoveredAddr by remember { mutableStateOf("") }
+    var discoveredCode by remember { mutableStateOf("") }
+    val connectScope = rememberCoroutineScope()
+    fun doScanPair(addr: String, code: String) {
+        val base = ServerUrl.normalize(addr)
+        if (base.isEmpty() || !PairCode.isValid(code)) {
+            connectStatus = "地址或配对码不对：地址填 NAS 的 IP/域名，" +
+                "配对码为管理台生成的 8 位"
+            return
+        }
+        connectStatus = "配对登录中…"
+        connectScope.launch {
+            try {
+                val srv = api.pair(base, code, session.deviceName)
+                store.addServer(srv)
+                store.saveSession(srv)
+                servers = store.loadServers()
+                connectStatus = ""
+                onSwitch(srv)
+            } catch (e: ApiException) {
+                if (e.kind == ApiErrorKind.CERT &&
+                    e.certFingerprint.isNotEmpty()
+                ) {
+                    pendingPair = addr to code
+                    certPrompt = e
+                    connectStatus = ""
+                } else {
+                    connectStatus = e.userMessage()
+                }
+            } catch (e: Exception) {
+                connectStatus = "配对失败：${e.message}"
+            }
+        }
+    }
     Column(
         Modifier.fillMaxSize()
             .verticalScroll(rememberScrollState())
@@ -1483,6 +1615,9 @@ private fun ConnectScreen(
                 style = MaterialTheme.typography.headlineMedium,
             )
         }
+        // 1.0.25 一次扫码连接（取代旧扫码推送确认流程）：
+        // 手机双框一次填地址+配对码，推送后直接配对登录并
+        // 切换，证书信任弹窗遥控 OK。
         Column(
             Modifier.fillMaxWidth().glass(16.dp).padding(18.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -1500,6 +1635,49 @@ private fun ConnectScreen(
                     },
                 color = TextSub,
             )
+            TvButton(
+                "扫码连接飞牛 · 一次填地址+配对码",
+                onClick = { showConnectScan = true },
+                focusRequester = firstFocus,
+            )
+            TvButton(
+                "添加远端地址 / 配对新服务器（去设置）",
+                onClick = onOpenSettings,
+            )
+            if (connectStatus.isNotEmpty()) {
+                Text(connectStatus, color = Accent)
+            }
+        }
+        // 1.0.26 连接页自动发现：点选后在本页填配对码配对，
+        // 不用去设置手打地址；已保存服务器切换口径不变。
+        NasDiscoveryCard(onPick = { nas ->
+            discoveredAddr = nas.ip
+            connectStatus = "已选 ${nas.title}，填 8 位配对码后点配对登录"
+        })
+        if (discoveredAddr.isNotEmpty()) {
+            Column(
+                Modifier.fillMaxWidth().glass(16.dp).padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Text(
+                    "配对发现的 NAS：$discoveredAddr:5666",
+                    color = TextMain,
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                QrOutlinedTextField(
+                    value = discoveredCode,
+                    onValueChange = { discoveredCode = it },
+                    scanLabel = "配对码",
+                    label = { Text("配对码（8 位）") },
+                    placeholder = { Text("管理台生成的 8 位配对码") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                TvButton(
+                    "配对登录这台 NAS",
+                    onClick = { doScanPair(discoveredAddr, discoveredCode) },
+                )
+            }
         }
         Text(
             "已保存的服务器 / 地址", color = TextMain,
@@ -1524,14 +1702,6 @@ private fun ConnectScreen(
                     TvButton("切换", onClick = {
                         store.saveSession(srv)
                         onSwitch(srv)
-                    }, focusRequester = if (
-                        srv.base == servers.firstOrNull {
-                            it.base != session.base
-                        }?.base
-                    ) {
-                        firstFocus
-                    } else {
-                        null
                     })
                     Spacer(Modifier.width(10.dp))
                     TvButton("删除", onClick = {
@@ -1541,16 +1711,60 @@ private fun ConnectScreen(
                 }
             }
         }
-        TvButton(
-            "添加远端地址 / 配对新服务器（去设置）",
-            onClick = onOpenSettings,
-            modifier = Modifier.fillMaxWidth(),
-            focusRequester = if (
-                servers.none { it.base != session.base }
-            ) {
-                firstFocus
-            } else {
-                null
+    }
+    if (showConnectScan) {
+        ConnectScanDialog(
+            onPair = { addr, code ->
+                showConnectScan = false
+                doScanPair(addr, code)
+            },
+            onDismiss = { showConnectScan = false },
+        )
+    }
+    certPrompt?.let { e ->
+        AlertDialog(
+            containerColor = ThemeState.palette.sheetBg,
+            titleContentColor = TextMain,
+            textContentColor = TextMain,
+            shape = androidx.compose.foundation.shape
+                .RoundedCornerShape(24.dp),
+            onDismissRequest = {
+                certPrompt = null
+                connectStatus = "已取消信任该证书，未登录。"
+            },
+            title = { Text("证书不受信任") },
+            text = {
+                Text(
+                    "主机 ${e.certHost} 的证书不受系统信任。\n" +
+                        "SHA-256 指纹：\n${e.certFingerprint}\n" +
+                        "只有确认这是你自己的 NAS 才信任；" +
+                        "按遥控 OK 信任并继续登录。",
+                )
+            },
+            confirmButton = {
+                val trustFocus = remember { FocusRequester() }
+                LaunchedEffect(Unit) {
+                    runCatching { trustFocus.requestFocus() }
+                }
+                TvButton(
+                    "信任此证书并继续",
+                    focusRequester = trustFocus,
+                    onClick = {
+                        store.trustFingerprint(
+                            e.certHost, e.certFingerprint,
+                        )
+                        certPrompt = null
+                        pendingPair?.let { (addr, code) ->
+                            doScanPair(addr, code)
+                        }
+                    },
+                )
+            },
+            dismissButton = {
+                TvButton("取消", onClick = {
+                    certPrompt = null
+                    connectStatus = "已取消信任该证书，未登录。"
+                })
             },
         )
     }
@@ -1588,6 +1802,10 @@ private fun SearchScreen(
         }
     }
 
+    // 1.0.15 修搜索竞态：旧搜索后完成不覆盖新搜索结果
+    val searchGen = remember {
+        app.fnstream.mobile.core.RequestGen()
+    }
     fun doSearch(word: String = query) {
         val q = word.trim()
         if (q.isEmpty()) return
@@ -1596,16 +1814,20 @@ private fun SearchScreen(
         searchPrefs.edit().putString("words", historyWords.joinToString("\n")).apply()
         loading = true
         error = ""
+        val gen = searchGen.next()
         scope.launch {
             try {
-                results = api.search(session, q)
+                val found = api.search(session, q)
+                if (!searchGen.isCurrent(gen)) return@launch
+                results = found
                 SearchCache.query = q
                 SearchCache.results = results
             } catch (e: ApiException) {
+                if (!searchGen.isCurrent(gen)) return@launch
                 error = e.userMessage()
                 results = null
             } finally {
-                loading = false
+                if (searchGen.isCurrent(gen)) loading = false
             }
         }
     }
@@ -1620,7 +1842,14 @@ private fun SearchScreen(
     LaunchedEffect(results) {
         val list = results.orEmpty()
         if (list.any { it.guid == FocusMemory.searchGuid }) {
-            runCatching { resultFocus.requestFocus() }
+            // 结果卡可能尚未挂载：等一帧再请求，失败重试一次
+            kotlinx.coroutines.delay(60)
+            val ok = runCatching { resultFocus.requestFocus() }
+                .isSuccess
+            if (!ok) {
+                kotlinx.coroutines.delay(60)
+                runCatching { resultFocus.requestFocus() }
+            }
         }
     }
     val searchGridState = rememberLazyGridState()
@@ -1701,12 +1930,25 @@ private fun SearchScreen(
                 }
             }
             results!!.isEmpty() -> EmptyBox("没有搜到，换个关键词试试")
-            else -> LazyVerticalGrid(
-                columns = GridCells.Fixed(5),
+            else -> BoxWithConstraints(Modifier.fillMaxSize()) {
+                val wall = app.fnstream.mobile.core.PosterWallLayout
+                    .layout(maxWidth.value, maxHeight.value)
+                LazyVerticalGrid(
+                columns = GridCells.Fixed(
+                    app.fnstream.mobile.core.PosterWallLayout.COLUMNS
+                ),
                 state = searchGridState,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(18.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
+                contentPadding = PaddingValues(
+                    horizontal = wall.sidePadDp.dp,
+                    vertical = app.fnstream.mobile.core.PosterWallLayout
+                        .CONTENT_PAD_V_DP.dp,
+                ),
+                horizontalArrangement = Arrangement.spacedBy(
+                    app.fnstream.mobile.core.PosterWallLayout.H_GAP_DP.dp
+                ),
+                verticalArrangement = Arrangement.spacedBy(
+                    app.fnstream.mobile.core.PosterWallLayout.V_GAP_DP.dp
+                ),
                 modifier = Modifier.fillMaxSize(),
             ) {
                 items(results!!, key = { it.guid }) { item ->
@@ -1723,6 +1965,7 @@ private fun SearchScreen(
                         FocusMemory.searchGuid = item.guid
                         onItem(item)
                     }
+                }
                 }
             }
         }
@@ -1897,12 +2140,27 @@ private fun DetailScreen(
             } else {
                 null
             }
-            val restored = restoreId?.let { id ->
+            // 1.0.15 修焦点恢复静默失败：requestFocus() 返回
+            // Unit 且失败不抛（未挂载时静默），旧版 runCatching
+            // 后恒 true，恢复失败也不走兜底。先清记忆、请求后
+            // 等一帧以 onFocused 回调写回的 ID 实证是否真落焦。
+            var restored = false
+            if (restoreId != null) {
+                FocusMemory.detailFocusId = ""
                 runCatching {
-                    focusRegistry[id]?.requestFocus()
-                    true
-                }.getOrDefault(false)
-            } ?: false
+                    focusRegistry[restoreId]?.requestFocus()
+                }
+                kotlinx.coroutines.delay(90)
+                restored = FocusMemory.detailFocusId == restoreId
+                if (!restored) {
+                    // 未落焦：重试一次再判定，仍失败走下方兜底
+                    runCatching {
+                        focusRegistry[restoreId]?.requestFocus()
+                    }
+                    kotlinx.coroutines.delay(90)
+                    restored = FocusMemory.detailFocusId == restoreId
+                }
+            }
             if (!restored) {
                 runCatching {
                     if (children.isEmpty() && shown.canPlay &&
@@ -2265,7 +2523,7 @@ private fun SettingsScreen(
     }
     val clipboard = LocalClipboardManager.current
     val context = LocalContext.current
-    // 1.0.8 去服务器信息卡：初始焦点落主题卡当前主题按钮，
+    // 设置初始焦点由首个卡片控件承接，
     // 方向键下移进订阅/播放设置
     val firstFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) { runCatching { firstFocus.requestFocus() } }
@@ -2282,135 +2540,9 @@ private fun SettingsScreen(
                 style = MaterialTheme.typography.headlineMedium,
             )
         }
-        // 主题（1.0.9 只留深蓝灰横幅推荐/影院/Liquid Glass）：切换即生效并持久化
-        Card(
-            colors = CardDefaults.cardColors(containerColor = Surface),
-            shape = RoundedCornerShape(12.dp),
-            modifier = Modifier.fillMaxWidth(),
-        ) {
-            Column(Modifier.padding(16.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("主题", color = TextMain,
-                    style = MaterialTheme.typography.titleMedium)
-                Text("三套内置：深蓝灰横幅推荐、影院、Liquid Glass 液态玻璃；另可自定义主题色与壁纸，切换立即生效，重启保持，旧偏好不丢。",
-                    color = TextSub, style = MaterialTheme.typography.bodySmall)
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    items(app.fnstream.mobile.core.TvTheme.entries) { t ->
-                        TvButton(
-                            (if (ThemeState.theme == t) "☑ " else "☐ ") + t.label,
-                            selected = ThemeState.theme == t,
-                            onClick = { ThemeState.set(context, t) },
-                            focusRequester = if (ThemeState.theme == t) {
-                                firstFocus
-                            } else {
-                                null
-                            },
-                        )
-                    }
-                }
-                // 自定义主题色：颜色代码校验 + 预置色一键选
-                var customColorText by remember {
-                    mutableStateOf(
-                        app.fnstream.mobile.core.UiThemePrefs
-                            .customColorHex(context)
-                    )
-                }
-                var customColorStatus by remember { mutableStateOf("") }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    QrOutlinedTextField(
-                        value = customColorText,
-                        onValueChange = { customColorText = it },
-                        scanLabel = "自定义主题色",
-                        label = { Text("颜色代码（#RRGGBB）") },
-                        placeholder = { Text("如 #E50914") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TvButton("应用自定义色", onClick = {
-                        customColorStatus = if (ThemeState.setCustomColor(
-                                context, customColorText,
-                            )
-                        ) {
-                            "已应用自定义主题色 " +
-                                app.fnstream.mobile.core.CustomTheme
-                                    .toHex(ThemeState.customColorArgb)
-                        } else {
-                            "颜色代码格式不对，用 #RRGGBB（如 #E50914）"
-                        }
-                    })
-                }
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(
-                        app.fnstream.mobile.core.CustomTheme.PRESET_COLORS
-                    ) { hex ->
-                        TvButton(hex, onClick = {
-                            customColorText = hex
-                            if (ThemeState.setCustomColor(context, hex)) {
-                                customColorStatus = "已应用自定义主题色 $hex"
-                            }
-                        })
-                    }
-                }
-                if (customColorStatus.isNotEmpty()) {
-                    Text(customColorStatus, color = Accent,
-                        style = MaterialTheme.typography.bodySmall)
-                }
-                // 壁纸选择：预置渐变/自定义图片，持久化全表面生效
-                var wallpaperUrlText by remember {
-                    mutableStateOf(ThemeState.wallpaperUrl)
-                }
-                var wallpaperStatus by remember { mutableStateOf("") }
-                Text(
-                    "壁纸：" + ThemeState.wallpaper.label +
-                        "（点按钮切换，重启保持）",
-                    color = TextMain,
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    items(app.fnstream.mobile.core.Wallpaper.entries) { w ->
-                        TvButton(
-                            (if (ThemeState.wallpaper == w) "☑ " else "☐ ") +
-                                w.label,
-                            selected = ThemeState.wallpaper == w,
-                            onClick = { ThemeState.setWallpaper(context, w) },
-                        )
-                    }
-                }
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                ) {
-                    QrOutlinedTextField(
-                        value = wallpaperUrlText,
-                        onValueChange = { wallpaperUrlText = it },
-                        scanLabel = "壁纸图片地址",
-                        label = { Text("自定义壁纸图片地址") },
-                        placeholder = { Text("https://…/wallpaper.jpg") },
-                        singleLine = true,
-                        modifier = Modifier.weight(1f),
-                    )
-                    TvButton("应用壁纸", onClick = {
-                        wallpaperStatus = if (ThemeState.setWallpaperUrl(
-                                context, wallpaperUrlText,
-                            )
-                        ) {
-                            "已应用自定义壁纸"
-                        } else {
-                            "壁纸地址不对，只收 http/https 图片地址"
-                        }
-                    })
-                }
-                if (wallpaperStatus.isNotEmpty()) {
-                    Text(wallpaperStatus, color = Accent,
-                        style = MaterialTheme.typography.bodySmall)
-                }
-            }
-        }
-        // 直接订阅（池田追加）：直播/点播多条增删启停+测试拉取
-        DirectSubsCard(store, session, api)
+        // 1.0.25 去掉扫码连接飞牛入口，初始焦点落直接订阅卡
+        // 首个控件；配对走下方服务器卡原配对码方式。
+        DirectSubsCard(store, session, api, firstFocus)
         PlaybackSettingsCard()
         // 多服务器 / 远端连接（池田追加）：局域网+远端地址列表，
             // 切换保留各自配对令牌，证书 pin 按主机分别保存。
@@ -2421,7 +2553,49 @@ private fun SettingsScreen(
             var remoteAddress by remember { mutableStateOf("") }
             var newPairCode by remember { mutableStateOf("") }
             var serverStatus by remember { mutableStateOf("") }
+            var showConnectScan by remember { mutableStateOf(false) }
+            var certPrompt by remember {
+                mutableStateOf<ApiException?>(null)
+            }
+            var pendingPair by remember {
+                mutableStateOf<Pair<String, String>?>(null)
+            }
             val serverScope = rememberCoroutineScope()
+            fun doPairNewServer(addr: String, code: String) {
+                remoteAddress = addr
+                newPairCode = code
+                val base = ServerUrl.normalize(addr)
+                if (base.isEmpty() || !PairCode.isValid(code)) {
+                    serverStatus = "先填新 NAS 地址与 8 位配对码"
+                    return
+                }
+                serverStatus = "配对登录中…"
+                serverScope.launch {
+                    try {
+                        val srv = api.pair(
+                            base, code, session.deviceName,
+                        )
+                        store.addServer(srv)
+                        store.saveSession(srv)
+                        servers = store.loadServers()
+                        newPairCode = ""
+                        serverStatus = "已配对并切换到新服务器"
+                        onSwitch(srv)
+                    } catch (e: ApiException) {
+                        if (e.kind == ApiErrorKind.CERT &&
+                            e.certFingerprint.isNotEmpty()
+                        ) {
+                            pendingPair = addr to code
+                            certPrompt = e
+                            serverStatus = ""
+                        } else {
+                            serverStatus = e.userMessage()
+                        }
+                    } catch (e: Exception) {
+                        serverStatus = "配对失败：${e.message}"
+                    }
+                }
+            }
             Card(
                 colors = CardDefaults.cardColors(containerColor = Surface),
                 shape = RoundedCornerShape(12.dp),
@@ -2463,6 +2637,16 @@ private fun SettingsScreen(
                             }
                         }
                     }
+                    TvButton(
+                        "扫码连接飞牛 · 一次填地址+配对码",
+                        onClick = { showConnectScan = true },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    NasDiscoveryCard(onPick = { nas ->
+                        remoteAddress = nas.ip
+                        serverStatus = "已填入发现的 NAS ${nas.title}，" +
+                            "填配对码后点配对新服务器"
+                    })
                     QrOutlinedTextField(
                         value = remoteAddress,
                         onValueChange = { remoteAddress = it },
@@ -2524,30 +2708,69 @@ private fun SettingsScreen(
                         modifier = Modifier.fillMaxWidth(),
                     )
                     TvButton("配对新服务器", onClick = {
-                        val base = ServerUrl.normalize(remoteAddress)
-                        if (base.isEmpty() || !PairCode.isValid(newPairCode)) {
-                            serverStatus = "先填新 NAS 地址与 8 位配对码"
-                        } else {
-                            serverStatus = "配对中…"
-                            serverScope.launch {
-                                try {
-                                    val srv = api.pair(
-                                        base, newPairCode, session.deviceName)
-                                    store.addServer(srv)
-                                    servers = store.loadServers()
-                                    newPairCode = ""
-                                    serverStatus = "新服务器已配对保存，点切换使用"
-                                } catch (e: ApiException) {
-                                    serverStatus = e.userMessage()
-                                }
-                            }
-                        }
+                        doPairNewServer(remoteAddress, newPairCode)
                     })
                     if (serverStatus.isNotEmpty()) {
                         Text(serverStatus, color = Accent,
                             style = MaterialTheme.typography.bodySmall)
                     }
                 }
+            }
+            if (showConnectScan) {
+                ConnectScanDialog(
+                    onPair = { addr, code ->
+                        showConnectScan = false
+                        doPairNewServer(addr, code)
+                    },
+                    onDismiss = { showConnectScan = false },
+                )
+            }
+            certPrompt?.let { e ->
+                AlertDialog(
+                    containerColor = ThemeState.palette.sheetBg,
+                    titleContentColor = TextMain,
+                    textContentColor = TextMain,
+                    shape = androidx.compose.foundation.shape
+                        .RoundedCornerShape(24.dp),
+                    onDismissRequest = {
+                        certPrompt = null
+                        serverStatus = "已取消信任该证书，未登录。"
+                    },
+                    title = { Text("证书不受信任") },
+                    text = {
+                        Text(
+                            "主机 ${e.certHost} 的证书不受系统信任。\n" +
+                                "SHA-256 指纹：\n${e.certFingerprint}\n" +
+                                "只有确认这是你自己的 NAS 才信任；" +
+                                "按遥控 OK 信任并继续登录。",
+                        )
+                    },
+                    confirmButton = {
+                        val trustFocus = remember { FocusRequester() }
+                        LaunchedEffect(Unit) {
+                            runCatching { trustFocus.requestFocus() }
+                        }
+                        TvButton(
+                            "信任此证书并继续",
+                            focusRequester = trustFocus,
+                            onClick = {
+                                store.trustFingerprint(
+                                    e.certHost, e.certFingerprint,
+                                )
+                                certPrompt = null
+                                pendingPair?.let { (addr, code) ->
+                                    doPairNewServer(addr, code)
+                                }
+                            },
+                        )
+                    },
+                    dismissButton = {
+                        TvButton("取消", onClick = {
+                            certPrompt = null
+                            serverStatus = "已取消信任该证书，未登录。"
+                        })
+                    },
+                )
             }
             // TMDB 元数据补全设置（池田改定）：Key 在 app 里填，
             // Keystore 加密保存；海报失败时直连 TMDB 补图。
@@ -2808,12 +3031,25 @@ private fun FavoritesScreen(
                 else if (tab == 0) "暂无收藏，详情页点「收藏」按钮收藏"
                 else "暂无观看历史"
             )
-            else -> LazyVerticalGrid(
-                columns = GridCells.Fixed(5),
+            else -> BoxWithConstraints(Modifier.fillMaxSize()) {
+                val wall = app.fnstream.mobile.core.PosterWallLayout
+                    .layout(maxWidth.value, maxHeight.value)
+                LazyVerticalGrid(
+                columns = GridCells.Fixed(
+                    app.fnstream.mobile.core.PosterWallLayout.COLUMNS
+                ),
                 state = favGridState,
-                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
-                horizontalArrangement = Arrangement.spacedBy(18.dp),
-                verticalArrangement = Arrangement.spacedBy(16.dp),
+                contentPadding = PaddingValues(
+                    horizontal = wall.sidePadDp.dp,
+                    vertical = app.fnstream.mobile.core.PosterWallLayout
+                        .CONTENT_PAD_V_DP.dp,
+                ),
+                horizontalArrangement = Arrangement.spacedBy(
+                    app.fnstream.mobile.core.PosterWallLayout.H_GAP_DP.dp
+                ),
+                verticalArrangement = Arrangement.spacedBy(
+                    app.fnstream.mobile.core.PosterWallLayout.V_GAP_DP.dp
+                ),
                 modifier = Modifier.fillMaxSize(),
             ) {
                 items(items, key = { it.guid + it.title }) { item ->
@@ -2835,6 +3071,7 @@ private fun FavoritesScreen(
                         FocusMemory.favoritesGuid = item.guid
                         onItem(item)
                     }
+                }
                 }
             }
         }
