@@ -4,6 +4,7 @@
 [fnStream](https://github.com/funwukong/fnStream) 继续作大脑：源、插件、采集、
 竞速都在 NAS，电视只负责连接、浏览、搜索、详情、直播与播放。
 空壳无内置片源、无内置订阅地址。
+
 注意：只有飞牛上安装fnStream才能与飞流 fnStream TV 版配对，目前只支持局域网家庭电视使用，远程暂未测试！
 
 ## 1.0.0
