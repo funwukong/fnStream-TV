@@ -220,12 +220,16 @@ class Tv021Test {
 
     @Test
     fun playEngineCycleAndParse() {
-        assertEquals(PlayEngine.IJK, PlayEngine.EXO.next())
-        assertEquals(PlayEngine.MPV, PlayEngine.IJK.next())
-        assertEquals(PlayEngine.EXO, PlayEngine.MPV.next())
+        if (BuildConfig.PLAYBACK_SAFE_QA) {
+            for (engine in PlayEngine.entries) assertEquals(PlayEngine.EXO, engine.next())
+        } else {
+            assertEquals(PlayEngine.IJK, PlayEngine.EXO.next())
+            assertEquals(PlayEngine.MPV, PlayEngine.IJK.next())
+            assertEquals(PlayEngine.EXO, PlayEngine.MPV.next())
+        }
         assertEquals(PlayEngine.MPV, PlayEngine.parse("mpv"))
-        assertEquals(PlayEngine.MPV, PlayEngine.parse(null))
-        assertEquals(PlayEngine.MPV, PlayEngine.parse("unknown"))
+        assertEquals(PlayEngine.EXO, PlayEngine.parse(null))
+        assertEquals(PlayEngine.EXO, PlayEngine.parse("unknown"))
     }
 
     @Test

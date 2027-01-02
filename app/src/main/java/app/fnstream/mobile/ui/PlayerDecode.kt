@@ -8,12 +8,14 @@ import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.mediacodec.MediaCodecUtil
+import app.fnstream.mobile.BuildConfig
 import app.fnstream.mobile.core.DecodeCapability
 import app.fnstream.mobile.core.DecodeMode
 import app.fnstream.mobile.core.DecodePolicy
 import app.fnstream.mobile.core.DecodeSelect
 import app.fnstream.mobile.core.Diag
 import app.fnstream.mobile.core.PerfPolicy
+import app.fnstream.mobile.core.LiveBitratePolicy
 
 /**
  * 解码模式存取 + Media3 渲染器工厂（点播/预览/直播共用同一条路）。
@@ -238,20 +240,29 @@ object DecodeCapProbe {
 fun ExoPlayer.applyDecodeCap(
     context: Context? = null,
     mode: DecodeMode = DecodeMode.HARDWARE_FIRST,
+) = applyVideoSelectionCap(context, mode, live = false)
+
+/** Live-only ABR. A transient resolution limit never replaces the device limit. */
+fun ExoPlayer.applyLiveDecodeCap(
+    context: Context? = null,
+    mode: DecodeMode = DecodeMode.HARDWARE_FIRST,
+    temporaryHeight: Int = 0,
+) = applyVideoSelectionCap(context, mode, live = true, temporaryHeight = temporaryHeight)
+
+private fun ExoPlayer.applyVideoSelectionCap(
+    context: Context?, mode: DecodeMode, live: Boolean,
+    temporaryHeight: Int = 0,
 ) {
-    // 分辨率按能力封顶，软解封顶 1080；强制最高支持档
-    // （1.0.22 基线口径，含 4K/8K 直播不降档；ABR 事后
-    // 降档与 UHD 守卫在直播层，口径不变）。
+    // Resolution remains bounded by decoder capability; live uses ABR, VOD highest.
     val max = DecodeCapability.exoMaxVideoSize(
         DecodeCapProbe.cap(context),
         software = mode == DecodeMode.SOFTWARE,
     )
+    val (width, height) = LiveBitratePolicy.resolutionCap(max, temporaryHeight)
     val b = trackSelectionParameters.buildUpon()
         .setMaxVideoBitrate(Int.MAX_VALUE)
-        .setForceHighestSupportedBitrate(true)
-    // 无上限时清掉旧封顶（软切硬后不残留 1080 上限）
-    if (max != null) b.setMaxVideoSize(max.first, max.second)
-    else b.setMaxVideoSize(Int.MAX_VALUE, Int.MAX_VALUE)
+        .setForceHighestSupportedBitrate(LiveBitratePolicy.forceHighest(live))
+        .setMaxVideoSize(width, height)
     trackSelectionParameters = b.build()
 }
 
@@ -269,7 +280,7 @@ fun tunnelingTrackSelector(
             .DefaultTrackSelector(context)
     selector.setParameters(
         selector.parameters.buildUpon()
-            .setTunnelingEnabled(enabled)
+            .setTunnelingEnabled(enabled && !BuildConfig.PLAYBACK_SAFE_QA)
             .build(),
     )
     return selector

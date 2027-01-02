@@ -57,8 +57,10 @@ class Tv125Test {
             "src/main/java/app/fnstream/mobile/ui/PlayerDecode.kt",
         )
         assertFalse(decode.contains("setTargetBufferBytes"))
-        // 基线强制最高档（含 8K 不降档）
-        assertTrue(decode.contains("setForceHighestSupportedBitrate(true)"))
+        // 点播保留原策略，直播调用独立的自适应选档入口。
+        assertTrue(live.contains("player.applyLiveDecodeCap(context, decodeMode, abrCapHeight)"))
+        assertTrue(decode.contains("applyLiveDecodeCap("))
+        assertTrue(decode.contains("setForceHighestSupportedBitrate(LiveBitratePolicy.forceHighest(live))"))
         // 清理 1.0.24 分片缓存残留
         assertTrue(live.contains("\"live-segments\""))
         assertTrue(live.contains("deleteRecursively()"))
@@ -86,8 +88,9 @@ class Tv125Test {
         )
         val live = src("src/main/java/app/fnstream/mobile/ui/Live.kt")
         assertTrue(
-            live.contains("containerRecovery(enginesLeft, untried.size)"),
+            live.contains("(container || decodeFailure) && switchEngineFallback(reason)"),
         )
+        assertTrue(live.contains("!container && !decodeFailure &&"))
         assertTrue(live.contains("reconnectJob?.isActive == true"))
         // TS 不强制 mime（基线 hls/dash/ism 口径）
         assertTrue(live.contains("\"hls\", \"m3u8\" -> \"application/x-mpegURL\""))

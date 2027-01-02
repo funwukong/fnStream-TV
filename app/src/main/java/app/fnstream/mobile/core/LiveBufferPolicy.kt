@@ -8,6 +8,13 @@ package app.fnstream.mobile.core
  */
 object LiveBufferPolicy {
 
+    /** 直播等待提示统一网速格式（1.0.28）。 */
+    fun formatSpeed(kbps: Int): String = when {
+        kbps <= 0 -> "测速中"
+        kbps >= 1000 -> "%.1f Mbps".format(kbps / 1000.0)
+        else -> "$kbps Kbps"
+    }
+
     // 10 直播缓冲档设置：稳定（默认）/均衡/低延迟（体育台）
     enum class Mode(val label: String) {
         STABLE("稳定"), BALANCED("均衡"), LOW_LATENCY("低延迟");

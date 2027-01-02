@@ -7,6 +7,9 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// 隔离播放器闪退使用，只影响显式请求的 QA 构建。
+val playbackSafeQa = providers.gradleProperty("fnstreamPlaybackSafeQa").map { it == "true" }.orElse(false)
+
 android {
     namespace = "app.fnstream.mobile"
     compileSdk = 35
@@ -21,8 +24,9 @@ android {
         ndk { abiFilters += listOf("arm64-v8a", "armeabi-v7a") }
         minSdk = 26
         targetSdk = 35
-        versionCode = 126
-        versionName = "1.0.26"
+        versionCode = 128
+        versionName = "1.0.28"
+        buildConfigField("boolean", "PLAYBACK_SAFE_QA", "false")
     }
 
     signingConfigs {
@@ -84,7 +88,10 @@ android {
         debug {
             // QA/验证包并行包名：不覆盖未来正式版，也不覆盖任何现有 App。
             applicationIdSuffix = ".qa"
-            versionNameSuffix = "-qa"
+            versionNameSuffix = if (playbackSafeQa.get()) "-qa-exo" else "-qa"
+            if (playbackSafeQa.get()) {
+                buildConfigField("boolean", "PLAYBACK_SAFE_QA", "true")
+            }
         }
         release {
             // 只用仓外固定正式钥匙签名；没配钥匙时产出未签名包并明示，

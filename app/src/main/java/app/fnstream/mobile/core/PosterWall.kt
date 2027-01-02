@@ -2,16 +2,16 @@ package app.fnstream.mobile.core
 
 /**
  * 点播海报墙排版（1.0.19 修「第二行海报底部被裁」）。
- * 真机验收口径：每行五张不变，一屏两行海报完整露出，
+ * 真机验收口径：每行六张填满宽度，一屏两行海报完整露出，
  * 第二行标题/年份评分不裁切，间隔拉开，海报白圈调细。
  * 卡宽同时受可用宽与可用高约束并保持竖版 2:3：高度不够时
  * 缩卡宽、多出的横向空间转成左右内边距，而不是裁第二行。
  */
 object PosterWallLayout {
-    const val COLUMNS = 5
+    const val COLUMNS = 6
     const val ROWS_VISIBLE = 2
-    const val H_GAP_DP = 22f
-    const val V_GAP_DP = 20f
+    const val H_GAP_DP = 16f
+    const val V_GAP_DP = 16f
     const val CONTENT_PAD_V_DP = 10f
     const val MIN_SIDE_PAD_DP = 12f
     /** 海报卡焦点白圈（原 4dp 太粗，导航分类 1.0.18 已是 2dp）。 */

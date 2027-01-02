@@ -11,7 +11,7 @@ class Tv102Test {
     @Test
     fun manualSwitchFailureReturnsToLastPlayable() {
         assertEquals(
-            PlayEngine.MPV,
+            if (BuildConfig.PLAYBACK_SAFE_QA) null else PlayEngine.MPV,
             EngineFallback.next(
                 PlayEngine.IJK,
                 tried = setOf(PlayEngine.IJK),
@@ -23,13 +23,13 @@ class Tv102Test {
     @Test
     fun fallbackOrderExoMpvIjkSkippingTried() {
         assertEquals(
-            PlayEngine.EXO,
+            if (BuildConfig.PLAYBACK_SAFE_QA) null else PlayEngine.EXO,
             EngineFallback.next(
                 PlayEngine.IJK, setOf(PlayEngine.IJK), null,
             ),
         )
         assertEquals(
-            PlayEngine.MPV,
+            if (BuildConfig.PLAYBACK_SAFE_QA) null else PlayEngine.MPV,
             EngineFallback.next(
                 PlayEngine.EXO,
                 setOf(PlayEngine.EXO, PlayEngine.IJK),

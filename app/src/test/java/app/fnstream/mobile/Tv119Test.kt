@@ -1,6 +1,7 @@
 package app.fnstream.mobile
 
 import app.fnstream.mobile.core.DecodePolicy
+import app.fnstream.mobile.core.LiveBufferPolicy
 import app.fnstream.mobile.core.LiveStallPolicy
 import app.fnstream.mobile.core.PosterWallLayout
 import org.junit.Assert.assertEquals
@@ -13,11 +14,11 @@ import org.junit.Test
  */
 class Tv119Test {
     @Test fun posterRingThinnerAndGapsWider() {
-        assertEquals(5, PosterWallLayout.COLUMNS)
+        assertEquals(6, PosterWallLayout.COLUMNS)
         assertEquals(2f, PosterWallLayout.FOCUS_BORDER_DP, 0.001f)
         assertTrue(PosterWallLayout.UNFOCUSED_BORDER_DP < 1.2f)
-        assertTrue(PosterWallLayout.H_GAP_DP > 18f)
-        assertTrue(PosterWallLayout.V_GAP_DP > 16f)
+        assertTrue(PosterWallLayout.H_GAP_DP in 12f..18f)
+        assertTrue(PosterWallLayout.V_GAP_DP >= 16f)
         assertTrue(PosterWallLayout.FOCUS_SCALE < 1.05f)
     }
 
@@ -29,8 +30,8 @@ class Tv119Test {
         assertEquals(
             wall.cardWidthDp * 3f / 2f, wall.cardHeightDp, 0.01f,
         )
-        val totalW = wall.sidePadDp * 2 + wall.cardWidthDp * 5 +
-            PosterWallLayout.H_GAP_DP * 4
+        val totalW = wall.sidePadDp * 2 + wall.cardWidthDp * 6 +
+            PosterWallLayout.H_GAP_DP * 5
         assertTrue(totalW <= 904.01f)
         // 焦点放大溢出被行距/内边距吸收，第二行底部不裁
         val overflowY = wall.cardHeightDp *
@@ -166,5 +167,13 @@ class Tv119Test {
         // 点播缓冲口径不动
         assertEquals(800, DecodePolicy.exoBuffer(false, 9).startMs)
         assertEquals(2_000, DecodePolicy.exoBuffer(false, 9).rebufferMs)
+    }
+
+    @Test fun liveHintSpeedFormat() {
+        assertEquals("测速中", LiveBufferPolicy.formatSpeed(0))
+        assertEquals("800 Kbps", LiveBufferPolicy.formatSpeed(800))
+        assertEquals("2.5 Mbps", LiveBufferPolicy.formatSpeed(2500))
+        val wall = PosterWallLayout.layout(904f, 444f)
+        assertTrue(wall.sidePadDp <= 16f)
     }
 }

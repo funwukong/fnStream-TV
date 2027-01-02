@@ -21,6 +21,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
+import app.fnstream.mobile.BuildConfig
 import app.fnstream.mobile.core.DecodeMode
 import app.fnstream.mobile.core.DecodePolicy
 import app.fnstream.mobile.core.Diag
@@ -38,11 +39,11 @@ import tv.danmaku.ijk.media.player.IjkMediaPlayer
  * 以独立 .so 动态链接打包，义务说明见 README「许可证与参考说明」。
  */
 enum class PlayEngine(val label: String, val desc: String) {
-    EXO("EXO", "Media3 ExoPlayer，兼容与硬解最稳"),
+    EXO("EXO", "Media3 ExoPlayer，兼容与硬解最稳（默认）"),
     IJK("IJK", "ijkplayer FFmpeg 内核，老盒子/特殊编码兜底"),
-    MPV("MPV", "libmpv 内核，格式与字幕支持最全（默认）");
+    MPV("MPV", "libmpv 内核，格式与字幕支持最全");
 
-    fun next(): PlayEngine = when (this) {
+    fun next(): PlayEngine = if (BuildConfig.PLAYBACK_SAFE_QA) EXO else when (this) {
         EXO -> IJK
         IJK -> MPV
         MPV -> EXO
@@ -50,7 +51,7 @@ enum class PlayEngine(val label: String, val desc: String) {
 
     companion object {
         fun parse(raw: String?): PlayEngine =
-            entries.firstOrNull { it.name.equals(raw, true) } ?: MPV
+            entries.firstOrNull { it.name.equals(raw, true) } ?: EXO // 1.0.27 默认 EXO：MPV 原生库在部分电视进播放即崩，不再作默认
     }
 }
 
@@ -67,6 +68,7 @@ object EngineFallback {
         lastPlayable: PlayEngine?,
         preferredOrder: List<PlayEngine>? = null,
     ): PlayEngine? {
+        if (BuildConfig.PLAYBACK_SAFE_QA) return null
         // 1.0.14：4K/8K 直播回退顺序 EXO→IJK→MPV（MPV 易落
         // hwdec=no 软解黑屏，放最后），不被上一台可播引擎插队。
         val order = preferredOrder ?: (listOfNotNull(lastPlayable) +
@@ -80,12 +82,13 @@ object EnginePrefs {
     private const val KEY_ENGINE = "play_engine"
 
     fun load(context: Context): PlayEngine =
-        PlayEngine.parse(
+        if (BuildConfig.PLAYBACK_SAFE_QA) PlayEngine.EXO else PlayEngine.parse(
             context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
                 .getString(KEY_ENGINE, null)
         )
 
     fun save(context: Context, engine: PlayEngine) {
+        if (BuildConfig.PLAYBACK_SAFE_QA) return
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             .edit().putString(KEY_ENGINE, engine.name).apply()
     }
@@ -149,7 +152,12 @@ fun NativeEngineView(
     live: Boolean = false,
     bufferMode: app.fnstream.mobile.core.LiveBufferPolicy.Mode =
         app.fnstream.mobile.core.LiveBufferPolicy.Mode.STABLE,
+    onFirstVideoFrame: () -> Unit = {},
 ) {
+    if (BuildConfig.PLAYBACK_SAFE_QA) {
+        LaunchedEffect(engine) { onError("EXO 排障版已隔离原生播放器") }
+        return
+    }
     val context = LocalContext.current
     var surface by remember { mutableStateOf<Surface?>(null) }
     // 1.0.15 修「Surface 重建复用已释放原生播放器」：Surface
@@ -207,7 +215,7 @@ fun NativeEngineView(
         PlayEngine.IJK -> IjkView(
             context, surf, url, headers, decodeMode, startSec, speed,
             controller, onBuffering, onPlaying, onError, onEnded,
-            reportSize, live, bufferMode,
+            reportSize, live, bufferMode, onFirstVideoFrame,
         )
         PlayEngine.MPV -> MpvView(
             context, surf, url, headers, decodeMode, startSec, speed,
@@ -237,9 +245,12 @@ private fun IjkView(
     live: Boolean = false,
     bufferMode: app.fnstream.mobile.core.LiveBufferPolicy.Mode =
         app.fnstream.mobile.core.LiveBufferPolicy.Mode.STABLE,
+    onFirstVideoFrame: () -> Unit = {},
 ) {
     val player = remember(url, decodeMode, headers, live, bufferMode) {
-        runCatching { IjkMediaPlayer.loadLibrariesOnce(null) }
+        // 1.0.27 原生库加载/构造失败不闪退，报错误走引擎回退
+        runCatching {
+        IjkMediaPlayer.loadLibrariesOnce(null)
         IjkMediaPlayer().apply {
             val hard = DecodePolicy.isHard(decodeMode)
             val ijkPreset = if (live) {
@@ -294,6 +305,11 @@ private fun IjkView(
             setOption(IjkMediaPlayer.OPT_CATEGORY_FORMAT, "user_agent", headers["User-Agent"] ?: "fnStream-TV/1.0.2")
             setOption(IjkMediaPlayer.OPT_CATEGORY_CODEC, "skip_loop_filter", if (hard) 48L else softOpts.ijkSkipLoopFilter)
         }
+        }.getOrNull()
+    }
+    if (player == null) {
+        LaunchedEffect(url) { onError("IJK 内核初始化失败") }
+        return
     }
     DisposableEffect(player, surface) {
         var released = false
@@ -317,7 +333,7 @@ private fun IjkView(
                 tv.danmaku.ijk.media.player.IMediaPlayer.MEDIA_INFO_BUFFERING_START -> onBuffering(true)
                 tv.danmaku.ijk.media.player.IMediaPlayer.MEDIA_INFO_BUFFERING_END -> onBuffering(false)
                 tv.danmaku.ijk.media.player.IMediaPlayer.MEDIA_INFO_VIDEO_RENDERING_START -> {
-                    onBuffering(false); onPlaying(true)
+                    onBuffering(false); onPlaying(true); onFirstVideoFrame()
                 }
             }
             true
@@ -450,6 +466,8 @@ private fun MpvView(
         app.fnstream.mobile.core.LiveBufferPolicy.Mode.STABLE,
 ) {
     val mpv = remember(url, decodeMode, headers) {
+        // 1.0.27 原生库加载/构造失败不闪退，报错误走引擎回退
+        runCatching {
         MPVLib.create(context.applicationContext)?.apply {
             setOptionString("config", "no")
             // 1.0.2 4K解码加强（参考 WebHomeTV 多内核/硬解思路自研）：
@@ -581,6 +599,7 @@ private fun MpvView(
             }
             init()
         }
+        }.getOrNull()
     }
     if (mpv == null) {
         LaunchedEffect(url) { onError("MPV 内核初始化失败") }

@@ -68,6 +68,7 @@ import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.ui.PlayerView
 import app.fnstream.mobile.core.ApiException
 import app.fnstream.mobile.core.DecodeMode
+import app.fnstream.mobile.core.DecodePolicy
 import app.fnstream.mobile.core.DecodeSelect
 import app.fnstream.mobile.core.Diag
 import app.fnstream.mobile.core.FnApi
@@ -251,7 +252,11 @@ fun PlayerScreen(
             context,
             decodeRenderersFactory(context, decodeMode),
         ).applyTv4kDefaults()
-            .setTrackSelector(tunnelingTrackSelector(context))
+            .setTrackSelector(tunnelingTrackSelector(context,
+                DecodePolicy.tunnelEnabled(
+                    PlaybackPrefs.tunnel(context),
+                    PlaybackPrefs.tunnelBlacklisted(context),
+                ))) // 1.0.27 点播隧道跟设置（默认关），不再写死开
             .setMediaSourceFactory(DefaultMediaSourceFactory(dataSourceFactory))
             .build()
             .apply {
